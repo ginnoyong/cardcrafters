@@ -41,7 +41,14 @@ import { selectMyItems } from "@/components/player/my-items";
 import PromptBar from "@/components/player/PromptBar";
 import RatingPanel, { type ScoreSubmitOutcome } from "@/components/player/RatingPanel";
 import TeamJudgeCard from "@/components/TeamJudgeCard";
-import { PeoplesChoiceBanner, StandingsList, WinnerBanner, teamLabel, cardDisplayLabel } from "@/components/Standings";
+import {
+  PeoplesChoiceBanner,
+  StandingsList,
+  WinnerBanner,
+  teamLabel,
+  cardDisplayLabel,
+  type BannerFlipCard,
+} from "@/components/Standings";
 import {
   createGameSocket,
   emitAck,
@@ -377,6 +384,32 @@ function WaitingScreen({ identity }: { identity: JoinIdentity }) {
     snapshot?.teams.find((t) => t.id === snapshot?.winnerTeamId)?.montageImageUrl ?? null;
   const peoplesChoicePoster =
     snapshot?.teams.find((t) => t.id === snapshot?.peoplesChoiceTeamId)?.montageImageUrl ?? null;
+  // RESULTS flip-card payloads (sticker face data) — same shape the GM banners
+  // consume; the player snapshot already carries every team's items/layout,
+  // so the flip works client-side with no extra payload.
+  const winnerCardTeam = snapshot?.teams.find((t) => t.id === snapshot?.winnerTeamId) ?? null;
+  const winnerCard: BannerFlipCard | null = winnerCardTeam
+    ? {
+        items: winnerCardTeam.items,
+        layout: winnerCardTeam.layout,
+        greeting: winnerCardTeam.greeting.text,
+        cardRatioW: snapshot?.cardRatioW ?? DEFAULT_CARD_RATIO_W,
+        cardRatioH: snapshot?.cardRatioH ?? DEFAULT_CARD_RATIO_H,
+        teamLabel: `Team ${winnerCardTeam.label}`,
+      }
+    : null;
+  const peoplesChoiceCardTeam =
+    snapshot?.teams.find((t) => t.id === snapshot?.peoplesChoiceTeamId) ?? null;
+  const peoplesChoiceCard: BannerFlipCard | null = peoplesChoiceCardTeam
+    ? {
+        items: peoplesChoiceCardTeam.items,
+        layout: peoplesChoiceCardTeam.layout,
+        greeting: peoplesChoiceCardTeam.greeting.text,
+        cardRatioW: snapshot?.cardRatioW ?? DEFAULT_CARD_RATIO_W,
+        cardRatioH: snapshot?.cardRatioH ?? DEFAULT_CARD_RATIO_H,
+        teamLabel: `Team ${peoplesChoiceCardTeam.label}`,
+      }
+    : null;
   // Rated summary for JUDGING ("Your ratings: Team B: 7 · Team C: 5") —
   // open identity: card labels render as "Team {letter}" (cardDisplayLabel).
   const ratedSummary =
@@ -731,6 +764,8 @@ function WaitingScreen({ identity }: { identity: JoinIdentity }) {
                   <WinnerBanner
                     label={winnerLabel || "…"}
                     posterUrl={winnerPoster}
+                    card={winnerCard}
+                    sparkle
                     testId="player-winner-banner"
                   />
                   {/* Legacy REVEAL parity: pre-merge rows sit in REVEAL, so
@@ -739,6 +774,7 @@ function WaitingScreen({ identity }: { identity: JoinIdentity }) {
                     <PeoplesChoiceBanner
                       label={peoplesChoiceLabel}
                       posterUrl={peoplesChoicePoster}
+                      card={peoplesChoiceCard}
                       testId="player-peoples-choice"
                     />
                   ) : null}
