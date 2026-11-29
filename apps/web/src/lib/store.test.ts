@@ -889,3 +889,158 @@ describe("storeReducer — montageError lifecycle", () => {
     expect(s.teams[0]!.montageStatus).toBe("fallback");
   });
 });
+
+// ---------------------------------------------------------------------------
+// BUG: the activity feed was wiped by EVERY sync:full (refresh / reconnect
+// resync) because normalizeSnapshot reset it to [] — the feed went EMPTY in
+// late phases (SCORING/JUDGING/REVEAL) whenever a player's socket resynced or
+// they refreshed. The snapshot's item rows (which ride along, privacy-filtered)
+// are enough to rebuild it. Round-reset semantics (round-2 snapshot → fresh
+// feed) must be preserved.
+// ---------------------------------------------------------------------------
+
+describe("activity feed — sync:full rebuild (refresh/reconnect resync)", () => {
+  /** Server wire rows (ItemRow shape, UPPERCASE statuses + createdAt). */
+  function scoringSnapshotWithRows(rows: unknown[]): SyncFullEvent {
+    return baseSnapshot({
+      phase: "SCORING",
+      teams: [
+        {
+          id: TEAM_A,
+          name: "Team A",
+          label: "A",
+          memberCount: 1,
+          members: [{ id: PLAYER_ME, nickname: "Me", connected: true }],
+          itemCount: rows.length,
+          activity: [],
+          greeting: { text: "Hello!", status: "proposed" },
+          items: rows as unknown as SyncFullEvent["teams"][number]["items"],
+          layout: null,
+          critique: null,
+        },
+        baseSnapshot().teams[1]!,
+      ],
+    });
+  }
+
+  it("a page refresh during SCORING rebuilds the feed from snapshot item rows (was: empty)", () => {
+    const snap = scoringSnapshotWithRows([
+      {
+        id: "i1",
+        promptRaw: "red balloon",
+        nickname: "Me",
+        playerId: PLAYER_ME,
+        status: "READY",
+        imageUrl: "/static/items/i1.png",
+        createdAt: 5000,
+      },
+      {
+        id: "i2",
+        promptRaw: "happiness",
+        nickname: "Me",
+        playerId: PLAYER_ME,
+        status: "REJECTED",
+        failReason: "'happiness' is a feeling.",
+        createdAt: 4000,
+      },
+    ]);
+    const s = normalizeSyncFull(snap, {}, PLAYER_ME);
+    const feed = s.teams.find((t) => t.id === TEAM_A)!.activity;
+    // Newest (ready) first; the rejected row is a terminal entry with the reason.
+    expect(feed).toHaveLength(2);
+    expect(feed[0]).toMatchObject({
+      itemId: "i1",
+      text: "Me’s “red balloon” is on the card",
+      status: "ready",
+    });
+    expect(feed[1]).toMatchObject({
+      itemId: "i2",
+      text: "Me added “happiness”",
+      status: "rejected",
+      reason: "'happiness' is a feeling.",
+    });
+  });
+
+  it("a live BUILD feed survives a same-round sync:full without duplicates", () => {
+    let s: GameSnapshot | null = normalizeSyncFull(baseSnapshot(), {}, PLAYER_ME);
+    s = storeReducer(s, {
+      type: "itemPending",
+      payload: envelope({ itemId: "i1", promptRaw: "red balloon", nickname: "Me", teamId: TEAM_A }),
+    });
+    s = storeReducer(s, {
+      type: "itemReady",
+      payload: envelope({
+        itemId: "i1",
+        imageUrl: "/static/items/i1.png",
+        width: 100,
+        height: 100,
+        teamId: TEAM_A,
+      }),
+    });
+    expect(s!.teams[0]!.activity).toHaveLength(1);
+
+    // Resync mid-game (same round): the snapshot carries the READY row.
+    s = storeReducer(s, {
+      type: "sync:full",
+      snapshot: scoringSnapshotWithRows([
+        {
+          id: "i1",
+          promptRaw: "red balloon",
+          nickname: "Me",
+          playerId: PLAYER_ME,
+          status: "READY",
+          createdAt: 9000,
+        },
+      ]),
+      myPlayerId: PLAYER_ME,
+    });
+    const feed = s!.teams.find((t) => t.id === TEAM_A)!.activity;
+    expect(feed).toHaveLength(1); // rebuilt, NOT duplicated
+    const ids = feed.map((e) => e.itemId);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(feed[0]).toMatchObject({ itemId: "i1", status: "ready" });
+  });
+
+  it("round-reset semantics preserved: a round-2 snapshot's feed shows only round-2 rows", () => {
+    let s: GameSnapshot | null = normalizeSyncFull(
+      scoringSnapshotWithRows([
+        {
+          id: "i1",
+          promptRaw: "red balloon",
+          nickname: "Me",
+          playerId: PLAYER_ME,
+          status: "READY",
+          createdAt: 5000,
+        },
+      ]),
+      {},
+      PLAYER_ME,
+    );
+    expect(s!.teams[0]!.activity).toHaveLength(1);
+
+    // Next round starts: the snapshot has fresh (empty) round-2 rows — the
+    // round-1 feed must NOT carry over.
+    s = storeReducer(s, {
+      type: "sync:full",
+      snapshot: baseSnapshot({ round: 2 }),
+      myPlayerId: PLAYER_ME,
+    });
+    expect(s!.teams[0]!.activity).toEqual([]);
+  });
+
+  it("prev feed rides along when the server omits the items section (same round)", () => {
+    let s: GameSnapshot | null = normalizeSyncFull(baseSnapshot(), {}, PLAYER_ME);
+    s = storeReducer(s, {
+      type: "itemPending",
+      payload: envelope({ itemId: "i1", promptRaw: "red balloon", nickname: "Me", teamId: TEAM_A }),
+    });
+    // Payload with the teams section present but team A's items omitted.
+    const omitted = baseSnapshot({ phase: "SCORING" });
+    (omitted.teams[0] as unknown as Record<string, unknown>).items = undefined;
+    s = storeReducer(s, { type: "sync:full", snapshot: omitted, myPlayerId: PLAYER_ME });
+    expect(s!.teams[0]!.activity).toHaveLength(1);
+    expect(s!.teams[0]!.activity[0]).toMatchObject({ itemId: "i1" });
+  });
+});
+
+

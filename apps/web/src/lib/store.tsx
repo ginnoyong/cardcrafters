@@ -422,6 +422,44 @@ function trimActivity(entries: ClientActivityEntry[]): ClientActivityEntry[] {
   return entries.slice(0, ACTIVITY_FEED_MAX);
 }
 
+/** Rebuild a team's activity feed from sync:full item rows (newest first,
+ *  capped at ACTIVITY_FEED_MAX). Mirrors the live reducers' entry texts and
+ *  statuses: pending → "{nickname} added “{prompt}”", READY → "{nickname}’s
+ *  “{prompt}” is on the card", REJECTED/FAILED keep the "added" row as a
+ *  TERMINAL entry with the owner-only reason (filterItemsForIdentity on the
+ *  server already guarantees the viewer owns those rows). Dedupes naturally:
+ *  one row per itemId, so a resync can never duplicate live-accumulated
+ *  entries. Round-safe: snapshot rows are round-scoped, so a new round's
+ *  snapshot can never resurrect a previous round's feed. */
+function rebuildActivity(
+  rows: Array<{ item: ClientItem; ts: number }>,
+): ClientActivityEntry[] {
+  return trimActivity(
+    [...rows]
+      .sort((a, b) => b.ts - a.ts)
+      .map(({ item, ts }) => {
+        const nickname = item.nickname || "?";
+        if (item.status === "ready") {
+          return {
+            itemId: item.id,
+            text: item.promptRaw
+              ? `${nickname}’s “${item.promptRaw}” is on the card`
+              : "A new sticker joined the card",
+            ts,
+            status: "ready" as const,
+          };
+        }
+        return {
+          itemId: item.id,
+          text: `${nickname} added “${item.promptRaw}”`,
+          ts,
+          status: item.status as ClientActivityEntry["status"],
+          ...(item.reason ? { reason: item.reason } : {}),
+        };
+      }),
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Scoring-phase helpers: defensive parsers for the raw event payloads (see
 // SyncFullEvent — everything over the wire is untrusted JSON).
@@ -1301,28 +1339,38 @@ function normalizeSnapshot(
       // raw.teams omitted entirely → the row IS the prev client team (already
       // normalized); reuse it verbatim (see teamsOmitted above).
       if (teamsOmitted && prevTeam) return prevTeam;
-      // Raw sync:full rows carry server-only fields (failReason, playerId…)
-      // beyond the client shape — read them off a loose record type.
-      const items: ClientItem[] = (Array.isArray(t.items) ? t.items : prevTeam?.items ?? []).flatMap((row) => {
+      const itemsOmitted = !Array.isArray(t.items);
+      // Raw sync:full rows carry server-only fields (failReason, playerId…,
+      // createdAt for feed ordering) beyond the client shape — read them off a
+      // loose record type. Kept as {item, ts} pairs so the activity feed below
+      // can reuse the row timestamps.
+      const itemRows = (itemsOmitted ? prevTeam?.items ?? [] : t.items).flatMap((row) => {
         const r = row as unknown as Record<string, unknown>;
         const status = mapItemStatus(r?.status);
         if (!status) return []; // REMOVED and unknown statuses are dropped
         return [
           {
-            id: String(r.id ?? ""),
-            promptRaw: String(r.promptRaw ?? ""),
-            nickname: String(r.nickname ?? "?"),
-            ...(typeof r.playerId === "string" ? { playerId: r.playerId } : {}),
-            status,
-            ...(typeof r.imageUrl === "string" ? { imageUrl: r.imageUrl } : {}),
-            ...(typeof r.width === "number" && r.width > 0 ? { width: r.width } : {}),
-            ...(typeof r.height === "number" && r.height > 0 ? { height: r.height } : {}),
-            ...(typeof r.failReason === "string" && r.failReason
-              ? { reason: r.failReason }
-              : {}),
+            item: {
+              id: String(r.id ?? ""),
+              promptRaw: String(r.promptRaw ?? ""),
+              nickname: String(r.nickname ?? "?"),
+              ...(typeof r.playerId === "string" ? { playerId: r.playerId } : {}),
+              status,
+              ...(typeof r.imageUrl === "string" ? { imageUrl: r.imageUrl } : {}),
+              ...(typeof r.width === "number" && r.width > 0 ? { width: r.width } : {}),
+              ...(typeof r.height === "number" && r.height > 0 ? { height: r.height } : {}),
+              // Raw rows carry failReason; re-normalized client rows carry reason.
+              ...(typeof r.failReason === "string" && r.failReason
+                ? { reason: r.failReason }
+                : typeof r.reason === "string" && r.reason
+                  ? { reason: r.reason }
+                  : {}),
+            } satisfies ClientItem,
+            ts: Number.isFinite(Number(r.createdAt)) ? Number(r.createdAt) : 0,
           },
         ];
       });
+      const items: ClientItem[] = itemRows.map((p) => p.item);
       // Rebuild the owner ledger from rows attributed to me (resync/reconnect
       // path), keeping event-only details (exampleFix) from the old ledger.
       if (myPlayerId) {
@@ -1427,9 +1475,14 @@ function normalizeSnapshot(
         },
         items,
         layout,
-        // sync:full is authoritative but activity is event-only → start empty;
-        // the live feed rebuilds as events arrive.
-        activity: [],
+        // ACTIVITY FEED: sync:full is authoritative — rebuild the feed from
+        // the snapshot's item rows (the same source the live reducers mirror)
+        // so the feed survives a refresh / reconnect resync in ANY phase (it
+        // used to be wiped to [] on every sync:full, going empty in the late
+        // SCORING/JUDGING/REVEAL phases). When the server omits the items
+        // section entirely, the prev feed rides along verbatim (same
+        // prev-preservation rule as items/layout above).
+        activity: itemsOmitted && prevTeam ? prevTeam.activity : rebuildActivity(itemRows),
         // Critique persistence (D3): the persisted verdict from the snapshot
         // wins when present; otherwise the field stays null until the next
         // live `layout:critique` event arrives. When layout was omitted (and
