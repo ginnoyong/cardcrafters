@@ -361,12 +361,9 @@ describe("illegal transitions", () => {
     }
   });
 
-  it("new player join in BUILD → game_in_progress (rejoin allowed)", () => {
+  it("new player join in BUILD → allowed (rejoin allowed too)", () => {
     const state = mkState({ phase: PHASE.BUILD });
-    expect(transition(state, { type: "player:join", playerId: "p9", isNewPlayer: true, now: NOW })).toEqual({
-      ok: false,
-      reason: "game_in_progress",
-    });
+    expect(transition(state, { type: "player:join", playerId: "p9", isNewPlayer: true, now: NOW }).ok).toBe(true);
     expect(transition(state, { type: "player:join", playerId: "p1", isNewPlayer: false, now: NOW }).ok).toBe(true);
   });
 
@@ -411,11 +408,12 @@ describe("illegal transitions", () => {
     expect(transition(state, { type: "player:join", playerId: "p9", isNewPlayer: true, now: NOW }).ok).toBe(true);
   });
 
-  it("rejoin allowed in every phase; new joins rejected from BUILD onward", () => {
+  it("rejoin allowed in every phase; new joins only in LOBBY/GREETINGS/BUILD", () => {
+    const joinable = [PHASE.LOBBY, PHASE.GREETINGS, PHASE.BUILD];
     for (const phase of PHASE_ORDER) {
       const state = mkState({ phase });
       expect(transition(state, { type: "player:join", playerId: "p1", isNewPlayer: false, now: NOW }).ok).toBe(true);
-      if (phase === PHASE.LOBBY || phase === PHASE.GREETINGS) {
+      if (joinable.includes(phase)) {
         expect(transition(state, { type: "player:join", playerId: "p9", isNewPlayer: true, now: NOW }).ok).toBe(true);
       } else {
         expect(transition(state, { type: "player:join", playerId: "p9", isNewPlayer: true, now: NOW }).ok).toBe(false);

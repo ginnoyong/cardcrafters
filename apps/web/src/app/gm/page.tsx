@@ -135,8 +135,8 @@ function GmLogoutButton() {
 // ---------------------------------------------------------------------------
 // Demo mode: QR + link panel for the in-memory greeting-card demo rooms.
 // The GM subscribes to the demo room on the /demo namespace (demo:gm) to
-// show a live joined-count; "End demo" tears the room down, "Back" just
-// closes the panel — the demo keeps running in-memory either way.
+// show a live joined-count; "End demo" tears the room down and closes the
+// panel — players get the farewell and slots free up.
 // ---------------------------------------------------------------------------
 
 function DemoPanel({ demoId, onClose }: { demoId: string; onClose: () => void }) {
@@ -144,7 +144,7 @@ function DemoPanel({ demoId, onClose }: { demoId: string; onClose: () => void })
   const [qr, setQr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   // The demo:gm subscription was rejected (room gone / GM login required) —
-  // the panel degrades to a notice; QR/End are hidden, Back stays available.
+  // the panel degrades to a notice; QR/End are hidden, Close stays available.
   const [rejected, setRejected] = useState(false);
   // QR generation failure + retry (attempt counter bumps the QR effect deps).
   const [qrError, setQrError] = useState(false);
@@ -194,6 +194,11 @@ function DemoPanel({ demoId, onClose }: { demoId: string; onClose: () => void })
         if (p.demoId === demoId) setJoined(p.joined);
       },
     );
+    // The real game's build phase ends every live demo at once — the server
+    // emits demo:ended per room; THIS panel then shows the ended state.
+    const offEnded = onEvent<{ demoId: string }>(socket, "demo:ended", (p) => {
+      if (p.demoId === demoId) setRejected(true);
+    });
     void emitAck<{ ok: boolean; playerCount?: number; capacity?: number }>(
       socket,
       "demo:gm",
@@ -211,6 +216,7 @@ function DemoPanel({ demoId, onClose }: { demoId: string; onClose: () => void })
     return () => {
       alive = false;
       offState();
+      offEnded();
       socket.disconnect();
       socketRef.current = null;
     };
@@ -243,8 +249,8 @@ function DemoPanel({ demoId, onClose }: { demoId: string; onClose: () => void })
           This demo has ended.
         </p>
         <div className="cc-btn-row">
-          <button type="button" className="cc-btn" onClick={() => onClose()}>
-            Back
+          <button type="button" className="cc-btn" onClick={onClose}>
+            Close
           </button>
         </div>
       </section>
@@ -310,9 +316,6 @@ function DemoPanel({ demoId, onClose }: { demoId: string; onClose: () => void })
         no scoring, no judging.
       </p>
       <div className="cc-btn-row">
-        <button type="button" className="cc-btn" onClick={() => onClose()}>
-          Back
-        </button>
         <button type="button" className="cc-btn cc-btn-primary" onClick={() => void endDemo()}>
           End demo
         </button>
@@ -744,16 +747,7 @@ function WinnerRevealCard({
 // Console (post-creation view) — socket + store wiring
 // ---------------------------------------------------------------------------
 
-function Console({
-  game,
-  demo,
-  onStartDemo,
-}: {
-  game: CreatedGame;
-  /** Active demo room (null = none) — the panel itself renders in GmPage. */
-  demo: { demoId: string } | null;
-  onStartDemo: () => void;
-}) {
+function Console({ game }: { game: CreatedGame }) {
   const { snapshot, dispatch } = useGameStore();
   const [actionError, setActionError] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
@@ -1076,16 +1070,6 @@ function Console({
         </div>
         <div className="cc-btn-row">
           <ConnectionDot connected={connected} />
-          {demo ? null : (
-            <button
-              type="button"
-              className="cc-btn cc-btn-small"
-              onClick={onStartDemo}
-              aria-label="Start a demo"
-            >
-              ▶ Demo
-            </button>
-          )}
           <GmLogoutButton />
         </div>
       </header>
@@ -1446,7 +1430,8 @@ export default function GmPage() {
   // the error line gets a "Try again" button that re-runs tryResume.
   const [resumeCode, setResumeCode] = useState<string | null>(null);
   // Demo mode: the active in-memory demo room (null = none). The panel
-  // overlays the console/landing view; "Back" keeps the demo running.
+  // overlays the landing view (demo is reachable only from the /gm setup
+  // form); End demo tears the room down and closes the panel.
   const [demo, setDemo] = useState<{ demoId: string } | null>(null);
 
   /** POST /api/demo → the raw-http server creates a DemoHub room (GM-gated
@@ -1559,7 +1544,7 @@ export default function GmPage() {
         <GameStoreProvider>
           {/* The presenter-view link renders inside <Console/> (gated on the
               phase — hidden during BUILD); see Console's return JSX. */}
-          <Console game={game} demo={demo} onStartDemo={() => void startDemo()} />
+          <Console game={game} />
         </GameStoreProvider>
       ) : resuming ? (
         /* Deep-link/resume in flight: hold this placeholder instead of the

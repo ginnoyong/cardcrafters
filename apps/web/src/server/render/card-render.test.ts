@@ -161,6 +161,43 @@ describe("renderCardPng (real render, mock stickers)", () => {
     expect(isPaper(heroInside)).toBe(false);
   });
 
+  it("over-long greeting shrinks to fit the text zone — nothing is drawn below it", async () => {
+    // AI greetings are length-unbounded (greetingVariationsSchema has no max),
+    // so the renderer itself must fit the text: a greeting that wraps to more
+    // lines than the fixed 16%-tall zone (~171px @800) can hold at the default
+    // font (~36px → 45px/line → 4 lines max) must SHRINK, never spill below
+    // the zone (the old code clamped y0 to the zone top and grew downward).
+    const LONG_GREETING =
+      "Wishing you the very happiest of birthdays and a whole year filled " +
+      "with joy laughter adventures and every single thing you have ever " +
+      "wished for dear wonderful friend of mine"; // ~190 chars → >4 lines @36px/640px
+    const png = await renderCardPng([], { placements: [] }, LONG_GREETING);
+    const raw = await sharp(png).ensureAlpha().raw().toBuffer();
+
+    const zone = greetingZonePx(STAGE_W, STAGE_H, RATIO_W, RATIO_H);
+    const zoneBottom = Math.floor(zone.y + zone.height);
+
+    // Every pixel from the zone bottom to the canvas bottom is untouched paper
+    // (empty layout → nothing else could draw there) — the greeting must not
+    // overrun the card.
+    for (let y = zoneBottom; y < STAGE_H; y++) {
+      for (let x = 0; x < STAGE_W; x++) {
+        const p = pixelAt(raw, x, y, STAGE_W);
+        expect(isPaper(p), `non-paper pixel at (${x}, ${y}) below the text zone`).toBe(true);
+      }
+    }
+
+    // Sanity: the greeting is still drawn (shrunk), inside the zone.
+    let textPixels = 0;
+    for (let y = Math.ceil(zone.y); y < zone.y + zone.height; y++) {
+      for (let x = Math.ceil(zone.x); x < zone.x + zone.width; x++) {
+        const p = pixelAt(raw, x, y, STAGE_W);
+        if (p[3] === 255 && !isPaper(p)) textPixels++;
+      }
+    }
+    expect(textPixels).toBeGreaterThan(50);
+  });
+
   it("fail-open: an unloadable sticker is skipped, the rest still renders", async () => {
     const storageDir = await newStorageDir();
     const ok = await writeSticker(storageDir, "ok-item", "red balloon");

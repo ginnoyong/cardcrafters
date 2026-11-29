@@ -206,6 +206,17 @@ export class DemoHub {
     this.rooms.delete(id);
   }
 
+  /**
+   * End EVERY live room now (snapshot first — endDemo mutates the map).
+   * Used when the real game's build phase starts: all demos end at once.
+   * Returns the ids that were ended (for socket-layer demo:ended broadcasts).
+   */
+  endAll(): string[] {
+    const ids = [...this.rooms.keys()];
+    for (const id of ids) this.endDemo(id);
+    return ids;
+  }
+
   /** Room lookup (undefined when unknown / pruned / ended). */
   get(id: string): DemoRoom | undefined {
     return this.rooms.get(id);

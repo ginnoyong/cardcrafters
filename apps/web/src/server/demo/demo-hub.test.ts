@@ -168,6 +168,28 @@ describe("DemoHub", () => {
     expect(await hub.joinPlayer(id)).toEqual({ ok: false, error: "unknown_demo" });
   });
 
+  it("endAll ends every room, returns the ids, and clears pending grace timers", async () => {
+    const fired: string[] = [];
+    const hub = new DemoHub(okAi(), { graceMs: 30, onPlayersChanged: (id) => fired.push(id) });
+    const a = hub.createDemo();
+    const b = hub.createDemo();
+    const p = await joinOk(hub, a);
+    hub.disconnectPlayer(a, p.playerToken); // arms the pending grace timer
+    expect(hub.count(a)).toBe(1); // slot still held during grace
+
+    const ended = hub.endAll();
+    expect(ended.sort()).toEqual([a, b].sort());
+    expect(hub.get(a)).toBeUndefined();
+    expect(hub.get(b)).toBeUndefined();
+
+    // The grace timer never fires afterwards: no onPlayersChanged, no resurrection.
+    await new Promise((r) => setTimeout(r, 60));
+    expect(fired).toEqual([]);
+    expect(hub.get(a)).toBeUndefined();
+    expect(hub.count(a)).toBe(0);
+    expect(await hub.joinPlayer(a)).toEqual({ ok: false, error: "unknown_demo" });
+  }, 5000);
+
   it("rooms older than DEMO_TTL_MS are pruned on the next join", async () => {
     const hub = new DemoHub(okAi());
     const id = hub.createDemo();

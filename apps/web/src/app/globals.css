@@ -176,6 +176,14 @@ a.cc-btn:visited {
   color: var(--text);
 }
 
+/* Primary anchors keep their ivory label even when :visited — the rule above
+   outranks .cc-btn-primary (element+class+pseudo > class) and would otherwise
+   paint dark ink on the near-black primary fill (hub "Host a game", GM
+   "Export all cards"). */
+a.cc-btn-primary:visited {
+  color: #f4efe6;
+}
+
 .cc-btn:hover:not(:disabled) {
   border-color: var(--accent);
 }

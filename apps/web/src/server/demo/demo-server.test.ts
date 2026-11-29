@@ -51,6 +51,16 @@ function connectDemo(cookie?: string): ClientSocket {
   return socket;
 }
 
+/** Main-namespace socket (real game), same join pattern as ws-integration.test.ts. */
+function connectGame(): ClientSocket {
+  const socket = client(host(), {
+    path: "/socket.io",
+    transports: ["websocket"],
+  });
+  sockets.push(socket);
+  return socket;
+}
+
 /** Await the next event (with payload) on a socket. */
 function nextEvent<T = Record<string, unknown>>(socket: ClientSocket, event: string): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -320,5 +330,51 @@ describe("POST /api/demo (GM gate + room creation)", () => {
     } finally {
       delete process.env.GM_PASSWORD;
     }
+  });
+});
+
+/**
+ * Real game's build phase ends ALL demos: the GM approving greetings
+ * (gm:approveGreetings → BUILD) tears every live demo room down and the
+ * connected demo players receive demo:ended (see ws/server.ts opts.demoHub).
+ */
+describe("real game build phase ends all live demos", () => {
+  it("gm:approveGreetings → demo:ended to connected players + hub rooms removed", async () => {
+    // Live demo + a connected player (GM_PASSWORD deleted in beforeEach → ungated).
+    const demoRes = await fetch(`${host()}/api/demo`, { method: "POST" });
+    expect(demoRes.status).toBe(201);
+    const { demoId } = (await demoRes.json()) as { demoId: string };
+    expect(srv.demoHub.get(demoId)).toBeDefined();
+
+    const player = connectDemo();
+    const joinAck = await emitAck<{ ok: boolean }>(player, "demo:join", { demoId });
+    expect(joinAck.ok).toBe(true);
+    expect(srv.demoHub.count(demoId)).toBe(1);
+
+    // A real game via the HTTP API (theme required — the exact GM landing flow).
+    const gameRes = await fetch(`${host()}/api/games`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ teamCount: 2, theme: "Demo enders" }),
+    });
+    expect(gameRes.status).toBe(201);
+    const game = (await gameRes.json()) as { code: string };
+
+    // GM joins the real game (same payload pattern as ws-integration.test.ts).
+    const gm = connectGame();
+    const gmJoin = await emitAck<{ ok: boolean }>(gm, "join", { role: "gm", joinToken: game.code });
+    expect(gmJoin.ok).toBe(true);
+
+    // LOBBY→GREETINGS (theme) then GREETINGS→BUILD (approve) — the approve is
+    // what ends every demo. Listen BEFORE approving so nothing is missed.
+    const themeAck = await emitAck<{ ok: boolean; phase?: string }>(gm, "gm:setTheme", { theme: "Demo enders" });
+    expect(themeAck.ok).toBe(true);
+    const endedPromise = nextEvent<{ demoId: string }>(player, "demo:ended");
+    const approve = await emitAck<{ ok: boolean; phase?: string }>(gm, "gm:approveGreetings", {});
+    expect(approve.ok).toBe(true);
+    expect(approve.phase).toBe("BUILD");
+
+    expect(await endedPromise).toEqual({ demoId });
+    expect(srv.demoHub.get(demoId)).toBeUndefined();
   });
 });

@@ -106,6 +106,27 @@ function waitFor<T = Record<string, unknown>>(socket: Socket, event: string, tim
   });
 }
 
+/** Wait for an item:ready whose payload carries the given itemId. */
+function waitForReady(
+  socket: Socket,
+  itemId: string,
+  timeoutMs = 8_000,
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => {
+      socket.off("item:ready", handler);
+      reject(new Error(`timeout waiting for item:ready ${itemId}`));
+    }, timeoutMs);
+    const handler = (payload: Record<string, unknown>) => {
+      if (payload.itemId !== itemId) return; // another item's ready — keep waiting
+      clearTimeout(t);
+      socket.off("item:ready", handler);
+      resolve(payload);
+    };
+    socket.on("item:ready", handler);
+  });
+}
+
 describe("ws integration (memory repo, ephemeral port)", () => {
   it("(a) GM joins with the game code → ack ok + sync:full", async () => {
     const socket = connect({ role: "gm" });
@@ -1506,5 +1527,223 @@ describe("reveal:extend (keep the reveal on screen)", () => {
     expect(extend.ok).toBe(false);
 
     gm.close();
+  });
+});
+// ---------------------------------------------------------------------------
+// Late joins — the phase gate lets brand-new players in through BUILD, and a
+// BUILD joiner keeps full participation (prompts, scoring) once the round
+// moves on. Kicked players, however, stay out (removedAt + joinToken rules).
+// ---------------------------------------------------------------------------
+
+describe("late joins through BUILD", () => {
+  it("(lj1) fresh join during BUILD → sync:full carries the team's greeting + existing items; joiner submits mid-BUILD", { timeout: 15_000 }, async () => {
+    // Theme moves LOBBY → GREETINGS so the first player may join.
+    await hub.applyEvent(gameId, { type: "gm:setTheme", theme: "Late party", now: Date.now() });
+
+    // Seed the round-1 greeting for team A BEFORE anyone joins — the BUILD
+    // joiner's snapshot must carry it like any other teammate's would.
+    await repo.createGreeting({ teamId: teamAId, round: 1, text: "Welcome to team A", status: "proposed" });
+
+    const gm = connect({ role: "gm" });
+    await emitAck(gm, "join", { role: "gm", joinToken: gameCode });
+
+    const early = connect();
+    const earlyAck = await emitAck<{ ok: boolean; identity: { teamId: string } }>(early, "join", {
+      role: "player",
+      joinToken: joinTokenA,
+      nickname: "Early",
+    });
+    expect(earlyAck.ok).toBe(true);
+
+    // GREETINGS → BUILD: from here on, fresh joins are only possible because
+    // the join gate now stays open through BUILD.
+    const approve = await hub.applyEvent(gameId, { type: "gm:approveGreetings", now: Date.now() });
+    if (!approve.ok) throw new Error(`approveGreetings failed: ${approve.reason}`);
+    expect(approve.state.phase).toBe("BUILD");
+
+    // The early player submits so the joiner's snapshot has an existing item.
+    const earlySubmit = await emitAck<{ ok: boolean; itemId?: string }>(early, "player:submitPrompt", {
+      text: "blue kite",
+    });
+    expect(earlySubmit.ok).toBe(true);
+
+    // The BUILD joiner: a brand-new player, mid-round.
+    const joiner = connect();
+    const joinerSyncPromise = waitFor<SyncFullEvent>(joiner, "sync:full");
+    const joinerAck = await emitAck<{ ok: boolean; identity: { playerId: string; teamId: string } }>(
+      joiner,
+      "join",
+      { role: "player", joinToken: joinTokenA, nickname: "Latecomer" },
+    );
+    expect(joinerAck.ok).toBe(true);
+    expect(joinerAck.identity.teamId).toBe(teamAId);
+
+    const joinerSync = await joinerSyncPromise;
+    const teamA = (joinerSync.teams as unknown as Array<Record<string, unknown>>).find(
+      (t) => t.id === teamAId,
+    ) as Record<string, unknown> | undefined;
+    expect(teamA).toBeDefined();
+    // The team's seeded greeting rides along on the joiner's snapshot.
+    const greeting = teamA!.greeting as { text: string; status: string | null };
+    expect(greeting.text).toBe("Welcome to team A");
+    // ... and the teammate's existing item is visible too.
+    expect((teamA!.items as unknown[]).length).toBeGreaterThan(0);
+
+    // The joiner submits a prompt successfully mid-BUILD.
+    const joinerSubmit = await emitAck<{ ok: boolean; itemId?: string }>(joiner, "player:submitPrompt", {
+      text: "green frog",
+    });
+    expect(joinerSubmit.ok).toBe(true);
+    expect(joinerSubmit.itemId).toBeTruthy();
+    const joinerReady = waitForReady(gm, joinerSubmit.itemId!);
+
+    try {
+      // Drain the pipelines so the mock image handlers have written their
+      // PNGs before cleanup (same discipline as test (j)). Item-filtered
+      // waiters: two prompts are in flight, so a bare item:ready waiter could
+      // catch the OTHER item's event.
+      await waitForReady(gm, earlySubmit.itemId!);
+      await joinerReady;
+    } finally {
+      await rm(path.join(DEFAULT_ITEMS_DIR, `${earlySubmit.itemId!}.png`), { force: true });
+      await rm(path.join(DEFAULT_ITEMS_DIR, `${joinerSubmit.itemId!}.png`), { force: true });
+    }
+
+    joiner.close();
+    early.close();
+    gm.close();
+  });
+
+  it("(lj2) after gm:stopBuild the BUILD joiner can score:submit on a non-own card", { timeout: 15_000 }, async () => {
+    await hub.applyEvent(gameId, { type: "gm:setTheme", theme: "Score party", now: Date.now() });
+
+    const gm = connect({ role: "gm" });
+    await emitAck(gm, "join", { role: "gm", joinToken: gameCode });
+
+    // A first player joins during GREETINGS so approval can move to BUILD.
+    const rita = connect();
+    await emitAck(rita, "join", { role: "player", joinToken: joinTokenA, nickname: "Rita" });
+    const approve = await hub.applyEvent(gameId, { type: "gm:approveGreetings", now: Date.now() });
+    if (!approve.ok) throw new Error(`approveGreetings failed: ${approve.reason}`);
+
+    // The joiner arrives fresh DURING BUILD.
+    const lucy = connect();
+    const lucyAck = await emitAck<{ ok: boolean; identity: { playerId: string; teamId: string } }>(
+      lucy,
+      "join",
+      { role: "player", joinToken: joinTokenA, nickname: "Lucy" },
+    );
+    expect(lucyAck.ok).toBe(true);
+    expect(lucyAck.identity.teamId).toBe(teamAId);
+
+    // BUILD → SCORING.
+    const stop = await emitAck<{ ok: boolean; phase?: string }>(gm, "gm:stopBuild", {});
+    expect(stop.ok).toBe(true);
+    expect(stop.phase).toBe("SCORING");
+
+    // The joiner resyncs: the scoring snapshot carries her own team's cardId,
+    // so she can rate a card that is NOT her own (like test (s2)).
+    const resynced = new Promise<SyncFullEvent>((resolve) => lucy.once("sync:full", resolve));
+    await emitAck(lucy, "sync:resync", {});
+    const raw = await resynced;
+    const scoring = raw.scoring as {
+      cards: Array<{ cardId: string }>;
+      yourTeamCardId?: string;
+    };
+    expect(typeof scoring.yourTeamCardId).toBe("string");
+    const rateable = scoring.cards.find((c) => c.cardId !== scoring.yourTeamCardId);
+    expect(rateable).toBeDefined();
+
+    const submit = await emitAck<{ ok: boolean; reason?: string }>(lucy, "score:submit", {
+      cardId: rateable!.cardId,
+      score: 7,
+    });
+    expect(submit.ok).toBe(true);
+
+    lucy.close();
+    rita.close();
+    gm.close();
+  });
+
+  it("(lj3) kicked player's sessionToken rejoin during BUILD fails", { timeout: 15_000 }, async () => {
+    await hub.applyEvent(gameId, { type: "gm:setTheme", theme: "Kick party", now: Date.now() });
+
+    const gm = connect({ role: "gm" });
+    await emitAck(gm, "join", { role: "gm", joinToken: gameCode });
+
+    const victim = connect();
+    const victimAck = await emitAck<{ ok: boolean; identity: { playerId: string; sessionToken: string } }>(
+      victim,
+      "join",
+      { role: "player", joinToken: joinTokenA, nickname: "Victim" },
+    );
+    expect(victimAck.ok).toBe(true);
+
+    // GREETINGS → BUILD, then the kick (soft-kick: removedAt is set, the row
+    // stays — see hub.kickPlayer).
+    await hub.applyEvent(gameId, { type: "gm:approveGreetings", now: Date.now() });
+    const disconnected = new Promise<void>((resolve) => victim.on("disconnect", () => resolve()));
+    const kick = await emitAck<{ ok: boolean }>(gm, "gm:kick", {
+      playerId: victimAck.identity.playerId,
+    });
+    expect(kick.ok).toBe(true);
+    await disconnected;
+
+    // The kicked player tries to rejoin with their saved sessionToken during
+    // BUILD. The reconnect path requires removedAt === null (hub.ts), so the
+    // session is dead — and with no joinToken the fresh-join fallback refuses
+    // too. The join ack must fail.
+    const rejoin = connect({ sessionToken: victimAck.identity.sessionToken });
+    const rejoinAck = await emitAck<{ ok: boolean; error?: string }>(rejoin, "join", {
+      role: "player",
+    });
+    expect(rejoinAck.ok).toBe(false);
+    expect(rejoinAck.error).toBeTruthy();
+
+    // Even WITH the link's joinToken, a token-only auto attempt (no nickname)
+    // cannot resurrect the kicked session — a fresh join requires a nickname.
+    const autoAttempt = await emitAck<{ ok: boolean; error?: string }>(rejoin, "join", {
+      role: "player",
+      joinToken: joinTokenA,
+      sessionToken: victimAck.identity.sessionToken,
+    });
+    expect(autoAttempt.ok).toBe(false);
+    expect(autoAttempt.error).toBeTruthy();
+
+    rejoin.close();
+    gm.close();
+  });
+
+  it("(lj4) LOBBY-joined player disconnects and reconnects with the same sessionToken during BUILD → ok", { timeout: 15_000 }, async () => {
+    // The player joins while the game is still in LOBBY.
+    const first = connect();
+    const firstAck = await emitAck<{ ok: boolean; identity: { playerId: string; sessionToken: string } }>(
+      first,
+      "join",
+      { role: "player", joinToken: joinTokenA, nickname: "Pat" },
+    );
+    expect(firstAck.ok).toBe(true);
+    first.close();
+
+    // While they are gone the game moves all the way into BUILD.
+    await hub.applyEvent(gameId, { type: "gm:setTheme", theme: "Reunion party", now: Date.now() });
+    const approve = await hub.applyEvent(gameId, { type: "gm:approveGreetings", now: Date.now() });
+    if (!approve.ok) throw new Error(`approveGreetings failed: ${approve.reason}`);
+    expect(approve.state.phase).toBe("BUILD");
+
+    // Reconnect with the SAME sessionToken: rejoining (isNewPlayer: false) is
+    // allowed in every phase — including BUILD.
+    const second = connect({ sessionToken: firstAck.identity.sessionToken });
+    const secondSync = waitFor<SyncFullEvent>(second, "sync:full");
+    const ack2 = await emitAck<{ ok: boolean; identity?: { playerId: string; nickname: string } }>(
+      second,
+      "join",
+      { role: "player" },
+    );
+    expect(ack2.ok).toBe(true);
+    expect(ack2.identity!.playerId).toBe(firstAck.identity.playerId);
+    expect(ack2.identity!.nickname).toBe("Pat");
+    await secondSync;
+    second.close();
   });
 });

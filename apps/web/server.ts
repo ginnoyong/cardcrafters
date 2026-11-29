@@ -378,22 +378,26 @@ export async function createServer(opts: CreateServerOptions = {}): Promise<Card
   const ai = opts.ai ?? (await createAiRouter({ repo }));
   aiRef.ai = ai;
   ioRef.io = io;
-  // Socket handlers + image queue (BullMQ when REDIS_URL is set, memory
-  // otherwise — see registerSocketHandlers). The returned disposer shuts the
-  // queue worker down on server close.
-  const ws = registerSocketHandlers(io, hub, repo, ai);
-
   // Demo rooms (in-memory, fully separate from the game): dedicated /demo
   // socket namespace + demo hub sharing the same AI router (its greeting
   // call passes NO gameId, deliberately bypassing the per-game budget).
   // The onPlayersChanged hook pushes a fresh demo:state when a slot frees
   // WITHOUT a socket-layer broadcast (disconnect-grace expiry, TTL prune) —
   // otherwise the GM's live joined-count would go stale.
+  // Built BEFORE registerSocketHandlers so the gm:approveGreetings handler
+  // can end every live demo when the real game's build phase starts
+  // (endAllDemos via opts.demoHub). Safe: `io` exists here already.
   const demoHub = new DemoHub(ai, (demoId) => {
     if (demoHub.get(demoId)) broadcastDemoState(io, demoId, demoHub);
   });
   demoHubRef.demoHub = demoHub;
   registerDemoHandlers(io, demoHub);
+
+  // Socket handlers + image queue (BullMQ when REDIS_URL is set, memory
+  // otherwise — see registerSocketHandlers). The returned disposer shuts the
+  // queue worker down on server close. opts.demoHub wires the demos-end-on-
+  // build-start behavior into gm:approveGreetings.
+  const ws = registerSocketHandlers(io, hub, repo, ai, { demoHub });
 
   // Boot reconciliation: re-arm future phase timers / fire expired ones.
   await hydrateTimers(hub.timers, hub, repo);

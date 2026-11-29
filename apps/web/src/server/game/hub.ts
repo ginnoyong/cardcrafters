@@ -636,7 +636,7 @@ export class GameHub {
    * placeholder "Player" row) lets the client show the nickname form.
    *
    * Enforces the 12-per-team capacity cap and the "new players only in
-   * LOBBY/GREETINGS" phase guard.
+   * LOBBY/GREETINGS/BUILD" phase guard.
    */
   async joinPlayer(input: JoinPlayerInput): Promise<JoinPlayerResult> {
     // 1) Reconnect by session token — only when it maps to the requested team.
@@ -705,7 +705,7 @@ export class GameHub {
       throw new RepoError(`team ${team.label} is full (max ${MAX_TEAM_MEMBERS})`);
     }
 
-    // Phase guard: brand-new players may only enter during LOBBY. Dry-run the
+    // Phase guard: brand-new players may only enter during LOBBY/GREETINGS/BUILD. Dry-run the
     // pure transition before creating anything; the follow-up applyEvent below
     // is an idempotent no-op transition (state unchanged, no effects).
     const guard = transition(state, {

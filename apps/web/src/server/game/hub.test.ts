@@ -104,7 +104,7 @@ describe("player join flow", () => {
     ).rejects.toThrow(/full/);
   });
 
-  it("rejects brand-new players in BUILD (allowed in LOBBY/GREETINGS)", async () => {
+  it("allows brand-new players in BUILD (rating is the cutoff)", async () => {
     const { hub } = makeHub();
     const { teams, game } = await hub.createGame(DEFAULT_CARD_CONFIG, { teamCount: 1 });
     await hub.applyEvent(game.id, { type: "gm:setTheme", theme: "Birthday", now: NOW });
@@ -114,8 +114,13 @@ describe("player join flow", () => {
     expect(inGreetings.isNewPlayer).toBe(true);
 
     await hub.applyEvent(game.id, { type: "gm:approveGreetings", now: NOW });
+    // BUILD: late joiners are welcome until rating begins.
+    const inBuild = await hub.joinPlayer({ joinToken: teams[0]!.joinToken, nickname: "Late" });
+    expect(inBuild.isNewPlayer).toBe(true);
+
+    await hub.applyEvent(game.id, { type: "gm:stopBuild", now: NOW });
     await expect(
-      hub.joinPlayer({ joinToken: teams[0]!.joinToken, nickname: "Late" }),
+      hub.joinPlayer({ joinToken: teams[0]!.joinToken, nickname: "TooLate" }),
     ).rejects.toThrow(RepoError);
   });
 

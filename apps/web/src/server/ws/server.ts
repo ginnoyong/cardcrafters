@@ -60,6 +60,9 @@ import {
 import { createImageQueue } from "../queue/create-image-queue";
 import type { ImageQueue } from "../queue/queue";
 
+import type { DemoHub } from "../demo/demo-hub";
+import { endAllDemos } from "../demo/demo-server";
+
 import type { GameHub } from "../game/hub";
 import type { ItemRow, PlayerRow, Repository, TeamRow } from "../repo/repository";
 import { socketAuthMiddleware, type SocketData } from "./auth";
@@ -542,7 +545,7 @@ export function registerSocketHandlers(
   hub: GameHub,
   repo: Repository,
   ai?: AiRouter,
-  opts: { queue?: ImageQueue } = {},
+  opts: { queue?: ImageQueue; demoHub?: DemoHub } = {},
 ): { close(): Promise<void> } {
   io.use(socketAuthMiddleware(repo));
 
@@ -965,6 +968,10 @@ export function registerSocketHandlers(
         });
         if (result.ok) {
           ackOk(ack, { phase: result.state.phase });
+          // The real game's build phase started → ALL live demos end now and
+          // their connected players receive demo:ended. Fire-and-forget:
+          // never fail the ack over demo teardown.
+          if (opts.demoHub) endAllDemos(io, opts.demoHub);
           // Theme-consistent sticker style: derive ONCE per game at BUILD
           // start (fire-and-forget, non-fatal on failure).
           void deriveGameStyle(hub, repo, ai!, identity.gameId).catch((err: unknown) =>

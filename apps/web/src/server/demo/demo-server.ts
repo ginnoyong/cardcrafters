@@ -69,6 +69,20 @@ export function broadcastDemoState(io: Server, demoId: string, hub: DemoHub): vo
     });
 }
 
+/**
+ * End ALL live demos (real game's build phase started): tear every room down
+ * in the hub first, THEN broadcast demo:ended — emitting after the teardown
+ * means a same-tick demo:state cannot resurrect already-ended state.
+ * Returns the ids that were ended.
+ */
+export function endAllDemos(io: Server, hub: DemoHub): string[] {
+  const ids = hub.endAll();
+  for (const id of ids) {
+    io.of("/demo").to(`demo:${id}`).emit("demo:ended", { demoId: id });
+  }
+  return ids;
+}
+
 /** Register all /demo namespace handlers on the Socket.IO server. */
 export function registerDemoHandlers(io: Server, hub: DemoHub): void {
   const ns = io.of("/demo");

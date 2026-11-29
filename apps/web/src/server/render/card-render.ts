@@ -52,6 +52,10 @@ export const DEFAULT_CARD_WIDTH_PX = 800;
 const PAPER_COLOR = "#faf5ec";
 /** Greeting font size as a fraction of the render width (~4.5% → 36px @800). */
 const GREETING_FONT_FRACTION = 0.045;
+/** Greeting font family (shared by the fit loop and the draw call). */
+const GREETING_FONT_FAMILY = 'Georgia, "Times New Roman", serif';
+/** Readable floor for the fitted greeting font size (matches the old Math.max(8, …)). */
+const GREETING_MIN_FONT_SIZE = 8;
 /** Warm-tint alpha at |temperature| = 1 (the montage grading overlay scale). */
 const TEMPERATURE_TINT_MAX_ALPHA = 0.18;
 /** Warm/cool tint colors for the temperature overlay (temperature > 0 / < 0). */
@@ -180,19 +184,27 @@ export async function renderCardPng(
   ctx.fillStyle = PAPER_COLOR;
   ctx.fillRect(0, 0, width, height);
 
-  // -- greeting text (reserved zone, wrapped, centered) ----------------------
+  // -- greeting text (reserved zone, wrapped, centered, FITTED) --------------
   const zone = greetingZonePx(width, height, ratioW, ratioH);
-  const fontSize = Math.max(8, Math.round(width * GREETING_FONT_FRACTION));
+  const startSize = Math.max(GREETING_MIN_FONT_SIZE, Math.round(width * GREETING_FONT_FRACTION));
   const text = greeting.trim();
   if (text) {
     ctx.fillStyle = "#3a3230";
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    ctx.font = `${fontSize}px Georgia, "Times New Roman", serif`;
-    const lines = wrapText(ctx, text, zone.width);
+    // AI greetings are length-unbounded: fit the text to the zone by shrinking
+    // the font (readable floor 8px) instead of letting the block overflow.
+    const { lines, fontSize } = fitGreetingLines(ctx, text, zone.width, zone.height, startSize);
+    ctx.font = `${fontSize}px ${GREETING_FONT_FAMILY}`;
     const lineHeight = fontSize * 1.25;
     const blockH = lines.length * lineHeight;
-    const y0 = zone.y + Math.max(0, (zone.height - blockH) / 2);
+    // Center WITHIN the zone; hard backstop: even at the 8px floor an absurd
+    // greeting can exceed the zone — clamp so the block bottom never passes
+    // the card bottom (and never renders above y=0).
+    const y0 = Math.max(
+      0,
+      Math.min(zone.y + Math.max(0, (zone.height - blockH) / 2), height - blockH),
+    );
     lines.forEach((line, i) => {
       ctx.fillText(line, zone.x + zone.width / 2, y0 + i * lineHeight, zone.width);
     });
@@ -485,6 +497,31 @@ function applyGrading(
 // ---------------------------------------------------------------------------
 // Internals
 // ---------------------------------------------------------------------------
+
+/**
+ * Fit the greeting into the text zone: wrap at the start size, then shrink the
+ * font size (floor GREETING_MIN_FONT_SIZE) until the wrapped block's height
+ * (lines × fontSize × 1.25) fits maxHeight. Greetings that already fit keep
+ * the start size EXACTLY (no decrement, identical output to the old fixed-size
+ * renderer). Leaves ctx.font set at the fitted size for the caller's draw.
+ */
+function fitGreetingLines(
+  ctx: { measureText(text: string): { width: number }; font: string },
+  text: string,
+  maxWidth: number,
+  maxHeight: number,
+  startSize: number,
+): { lines: string[]; fontSize: number } {
+  let fontSize = Math.max(GREETING_MIN_FONT_SIZE, startSize);
+  for (;;) {
+    ctx.font = `${fontSize}px ${GREETING_FONT_FAMILY}`;
+    const lines = wrapText(ctx, text, maxWidth);
+    if (lines.length * fontSize * 1.25 <= maxHeight || fontSize <= GREETING_MIN_FONT_SIZE) {
+      return { lines, fontSize };
+    }
+    fontSize = Math.max(GREETING_MIN_FONT_SIZE, fontSize - 1);
+  }
+}
 
 /** Greedy word wrap; a single over-long word overflows (never splits words). */
 function wrapText(
