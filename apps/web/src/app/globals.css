@@ -1677,30 +1677,21 @@ no animations requiring sound. */
   margin: 0 0 0.25rem;
 }
 
-/* Winner reveal card (gm/page.tsx REVEAL/RESULTS): the winning team's card
-   centered under the winner banner at 2× the standard hero width (~960px
-   wrapper; the inner poster/sticker boxes keep the game's card ratio and
-   share the CardCanvas 70vh height cap so both faces render identically
-   sized). The whole visual is a button-like flip control (poster ⇄ sticker)
-   with the shared keyboard focus ring. */
-.cc-winner-card {
-  display: grid;
-  gap: 0.5rem;
-  margin-top: 1rem;
-}
-
-.cc-winner-card > [role="button"] {
-  width: min(960px, 100%);
+/* RESULTS banner flip control (poster ⇄ sticker lives INSIDE the banner
+   cards now — Standings.tsx BannerPoster; the old big winner reveal card
+   is gone): pointer cursor + the shared keyboard focus ring, mirroring
+   .cc-mini-flip. */
+.cc-banner-flip {
   cursor: pointer;
   border-radius: var(--radius);
 }
 
-.cc-winner-card > [role="button"]:focus-visible {
+.cc-banner-flip:focus-visible {
   outline: 3px solid var(--focus);
   outline-offset: 2px;
 }
 
-/* Warm ochre sparkle overlay on the winner poster face ONLY: two layered
+/* Warm ochre sparkle overlay on the winner banner's POSTER face: two layered
    pseudo-elements of deep-gold radial-gradient glints, twinkling slowly via
    opacity + a whisper of scale (pure CSS, no JS particles). On the light
    theme `screen`-blended light glints vanish on the ivory/poster, so the

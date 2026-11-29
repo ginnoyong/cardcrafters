@@ -30,8 +30,7 @@
  * GM auth IS knowing the game code (party-game trade-off, see ws/auth.ts).
  */
 
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
-import dynamic from "next/dynamic";
+import { useCallback, useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 
 import {
@@ -42,7 +41,13 @@ import {
   PHASE,
 } from "@cardcrafters/shared";
 
-import { PeoplesChoiceBanner, StandingsList, WinnerBanner, teamLabel } from "@/components/Standings";
+import {
+  PeoplesChoiceBanner,
+  StandingsList,
+  WinnerBanner,
+  teamLabel,
+  type BannerFlipCard,
+} from "@/components/Standings";
 import TeamJudgeCard, { JudgeScoreChip } from "@/components/TeamJudgeCard";
 import TeamMiniCanvas from "@/components/TeamMiniCanvas";
 import { compareTeamLabels, sortByTeamLabel } from "@/lib/team-label-sort";
@@ -56,12 +61,6 @@ import {
   onEvent,
   type AckResult,
 } from "@/lib/socket";
-// Client-only: react-konva throws at module load under Next's bundled React
-// (version check) — never evaluate it during SSR/prerender.
-const CardCanvas = dynamic(() => import("@/components/player/CardCanvas"), {
-  ssr: false,
-  loading: () => <div className="cc-canvas-wrap">Loading canvas…</div>,
-});
 import {
   GameStoreProvider,
   phaseLabel,
@@ -641,107 +640,6 @@ function TeamCard({
   );
 }
 
-// ---------------------------------------------------------------------------
-// Winner reveal card: the WINNING team's AI-montage poster inside the results
-// banner block — centered at 2× the standard hero width (~960px wrapper; the
-// poster box itself locks to the game's card ratio and shares the CardCanvas
-// 70vh height cap so both faces render identically sized). Poster face first
-// with a warm ochre sparkle overlay (.cc-winner-sparkle, pure CSS — no JS
-// particles; multiply-blended deep-gold glints that read on the light theme); click/Enter/Space flips to the sticker CardCanvas (the winning
-// team's items/layout/greeting — TeamJudgeCard pattern, aria-pressed, NO 3D
-// modal). Without a ready poster the composed CardCanvas renders statically
-// (no flip, no sparkle — nothing to twinkle on).
-// ---------------------------------------------------------------------------
-
-function WinnerRevealCard({
-  team,
-  cardRatioW = DEFAULT_CARD_RATIO_W,
-  cardRatioH = DEFAULT_CARD_RATIO_H,
-}: {
-  team: ClientTeam;
-  cardRatioW?: number;
-  cardRatioH?: number;
-}) {
-  // Flip state: false = the AI-montage poster (with sparkle), true = the
-  // composed sticker CardCanvas.
-  const [flipped, setFlipped] = useState(false);
-
-  const readyCount = team.items.filter((i) => i.status === "ready").length;
-  const posterReady = team.montageStatus === "ready" && !!team.montageImageUrl;
-
-  if (!posterReady) {
-    return (
-      <div className="cc-winner-card" aria-label={`the winning card by Team ${team.label}`}>
-        <CardCanvas
-          items={team.items}
-          layout={team.layout}
-          greeting={team.greeting.text}
-          cardRatioW={cardRatioW}
-          cardRatioH={cardRatioH}
-          building={false}
-          ariaLabel={`Team ${team.label}'s winning card — ${readyCount} stickers placed`}
-        />
-      </div>
-    );
-  }
-
-  return (
-    <div className="cc-winner-card">
-      <div
-        role="button"
-        tabIndex={0}
-        aria-pressed={flipped}
-        aria-label={
-          flipped
-            ? "show AI montage version of the winning card"
-            : "show sticker version of the winning card"
-        }
-        data-testid="gm-winner-flip"
-        onClick={() => setFlipped((v) => !v)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            setFlipped((v) => !v);
-          }
-        }}
-      >
-        {/* BOTH faces stay mounted; CSS-`display` toggle (same fix as
-            TeamMiniCanvas — conditional remount of CardCanvas per flip
-            rendered a blank 0-sized Konva stage). */}
-        <div style={{ display: flipped ? "none" : undefined }}>
-          <div
-            className="cc-montage cc-winner-sparkle"
-            style={{
-              aspectRatio: `${cardRatioW} / ${cardRatioH}`,
-              "--card-ratio-w": cardRatioW,
-              "--card-ratio-h": cardRatioH,
-            } as CSSProperties}
-            aria-label={`winning poster for Team ${team.label}`}
-          >
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={team.montageImageUrl ?? ""}
-              alt={`Winning poster by Team ${team.label}`}
-              className="cc-montage-img"
-            />
-          </div>
-        </div>
-        <div style={{ display: flipped ? undefined : "none" }}>
-          <CardCanvas
-            items={team.items}
-            layout={team.layout}
-            greeting={team.greeting.text}
-            cardRatioW={cardRatioW}
-            cardRatioH={cardRatioH}
-            resizeSignal={flipped}
-            building={false}
-            ariaLabel={`Team ${team.label}'s winning sticker card — ${readyCount} stickers placed`}
-          />
-        </div>
-      </div>
-    </div>
-  );
-}
 
 // ---------------------------------------------------------------------------
 // Console (post-creation view) — socket + store wiring
@@ -1015,11 +913,40 @@ function Console({ game }: { game: CreatedGame }) {
       : "");
   const resultsStage = phase === PHASE.REVEAL || phase === PHASE.RESULTS;
   // The winning team's live snapshot row (REVEAL/RESULTS only) — drives the
-  // big winner card in the banner block (AI poster ⇄ sticker flip).
+  // banner flip card's sticker face (AI poster ⇄ sticker flip).
   const winnerTeam =
     resultsStage && snapshot?.winnerTeamId
       ? snapshot.teams.find((t) => t.id === snapshot.winnerTeamId) ?? null
       : null;
+  // RESULTS banners: the flip-card payloads (sticker face data) resolved from
+  // the snapshot team rows — the tap-to-flip poster ⇄ sticker now lives
+  // INSIDE the banner cards (the old big WinnerRevealCard is gone). Ratios
+  // come from the snapshot (server-set game card ratio) with the shared
+  // defaults as fallback; the label is the display form ("Team A").
+  const winnerCard: BannerFlipCard | null = winnerTeam
+    ? {
+        items: winnerTeam.items,
+        layout: winnerTeam.layout,
+        greeting: winnerTeam.greeting.text,
+        cardRatioW: snapshot?.cardRatioW ?? DEFAULT_CARD_RATIO_W,
+        cardRatioH: snapshot?.cardRatioH ?? DEFAULT_CARD_RATIO_H,
+        teamLabel: `Team ${winnerTeam.label}`,
+      }
+    : null;
+  const peoplesChoiceTeam =
+    resultsStage && snapshot?.peoplesChoiceTeamId
+      ? snapshot.teams.find((t) => t.id === snapshot.peoplesChoiceTeamId) ?? null
+      : null;
+  const peoplesChoiceCard: BannerFlipCard | null = peoplesChoiceTeam
+    ? {
+        items: peoplesChoiceTeam.items,
+        layout: peoplesChoiceTeam.layout,
+        greeting: peoplesChoiceTeam.greeting.text,
+        cardRatioW: snapshot?.cardRatioW ?? DEFAULT_CARD_RATIO_W,
+        cardRatioH: snapshot?.cardRatioH ?? DEFAULT_CARD_RATIO_H,
+        teamLabel: `Team ${peoplesChoiceTeam.label}`,
+      }
+    : null;
   // JUDGING/SCORING: the team grid renders judge boxes (poster-first flip
   // card + actions) INSTEAD of the greeting/QR cards, and the mini-preview
   // grid is hidden — the boxes carry the poster/sticker view in both phases.
@@ -1307,6 +1234,8 @@ function Console({ game }: { game: CreatedGame }) {
             posterUrl={
               snapshot?.teams.find((t) => t.id === snapshot?.winnerTeamId)?.montageImageUrl ?? null
             }
+            card={winnerCard}
+            sparkle
             testId="gm-winner-banner"
           />
           {peoplesChoiceLabel ? (
@@ -1316,6 +1245,7 @@ function Console({ game }: { game: CreatedGame }) {
                 snapshot?.teams.find((t) => t.id === snapshot?.peoplesChoiceTeamId)
                   ?.montageImageUrl ?? null
               }
+              card={peoplesChoiceCard}
               testId="gm-peoples-choice"
             />
           ) : null}
@@ -1327,17 +1257,9 @@ function Console({ game }: { game: CreatedGame }) {
             peoplesChoiceTeamId={snapshot.peoplesChoiceTeamId}
             testId="gm-standings"
           />
-          {/* The winning team's AI-montage card — centered, 2× the standard
-              hero width, with a light golden sparkle on the poster face;
-              click/Enter/Space flips poster ⇄ sticker IN PLACE (no 3D modal
-              — the lightbox is gone). */}
-          {winnerTeam ? (
-            <WinnerRevealCard
-              team={winnerTeam}
-              cardRatioW={snapshot?.cardRatioW ?? DEFAULT_CARD_RATIO_W}
-              cardRatioH={snapshot?.cardRatioH ?? DEFAULT_CARD_RATIO_H}
-            />
-          ) : null}
+          {/* The tap-to-flip poster ⇄ sticker moved INSIDE the banners
+              above (WinnerBanner card/sparkle, PeoplesChoiceBanner card) —
+              the old big WinnerRevealCard is gone. */}
         </>
       ) : null}
 
