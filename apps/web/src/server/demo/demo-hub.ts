@@ -33,19 +33,23 @@ import {
   countWords,
   DEMO_COOLDOWN_MS,
   DEMO_MAX_INFLIGHT,
+  DEMO_POSTER_RETRY_COOLDOWN_MS,
   DEMO_TTL_MS,
   MAX_DEMO_PLAYERS,
   MAX_DEMO_STICKERS_PER_CARD,
   MAX_PROMPT_WORDS,
   moderationSchema,
   demoStickerSchema,
+  demoPosterImageSchema,
   type DemoSticker,
+  type DemoPosterImage,
 } from "@cardcrafters/shared";
 
 import type { AiRouter } from "../ai/router";
 import {
   DEFAULT_DEMO_STATIC_DIR,
   demoPlacementFor,
+  generateDemoPoster,
   generateDemoSticker,
 } from "./demo-image";
 
@@ -80,8 +84,20 @@ export interface DemoRoom {
   players: Map<string, DemoPlayer>;
   /** Sticker items this room has accumulated (keyed by itemId). */
   items: Map<string, DemoItem>;
+  /** Per-player AI poster state (keyed by playerToken) — see requestPoster. */
+  posters: Map<string, DemoPosterState>;
   /** Pending disconnect-grace timers per player token. */
   graceTimers: Map<string, NodeJS.Timeout>;
+}
+
+/** Per-player AI poster lifecycle state (demo poster step). One poster per
+ *  player: requestPoster dedups while generating/ready and re-fires after a
+ *  failure. imageUrl/width/height are set ONLY on the ready state. */
+export interface DemoPosterState {
+  status: "none" | "generating" | "ready" | "failed";
+  imageUrl?: string;
+  width?: number;
+  height?: number;
 }
 
 /** Result of DemoHub.submitPrompt. */
@@ -98,6 +114,22 @@ export type DemoStickerEventHandler = (
   event: DemoStickerEvent,
   payload: unknown,
 ) => void;
+
+/** Poster lifecycle events pushed out of the hub (wired to /demo sockets). */
+export type DemoPosterEvent = "demo:poster:ready" | "demo:poster:failed";
+export type DemoPosterEventHandler = (
+  demoId: string,
+  event: DemoPosterEvent,
+  payload: unknown,
+) => void;
+
+/** Result of DemoHub.requestPoster. On `alreadyReady` the READY poster
+ *  payload is included when the stored state is schema-valid (F5) so the
+ *  client can restore the ready face without a fresh event. */
+export type DemoPosterRequestResult =
+  | { ok: true; status: "generating" | "alreadyReady"; poster?: DemoPosterImage }
+  | { ok: false; code: "unknown_demo" | "no_stickers" }
+  | { ok: false; code: "cooldown"; retryMs: number };
 
 export type DemoJoinResult =
   | { ok: true; playerToken: string; playerNumber: number; greeting: string; capacity: number }
@@ -143,6 +175,9 @@ export type DemoHubOptions = {
   /** Fired when a sticker finishes (ready) or fails — the server relays it
    *  to the /demo room. Called ONLY while the room still exists. */
   onStickerEvent?: DemoStickerEventHandler;
+  /** Fired when a player's AI poster finishes (ready) or fails — the server
+   *  relays it to the /demo room. Called ONLY while the room still exists. */
+  onPosterEvent?: DemoPosterEventHandler;
   /** Static root the generated demo PNGs are written under (defaults to
    *  apps/web/public/static, served at /static/* by server.ts). */
   staticDir?: string;
@@ -157,6 +192,8 @@ export class DemoHub {
   private readonly onPlayersChanged?: (demoId: string) => void;
   /** Optional sticker-lifecycle hook (see DemoHubOptions.onStickerEvent). */
   private readonly onStickerEvent?: DemoStickerEventHandler;
+  /** Optional poster-lifecycle hook (see DemoHubOptions.onPosterEvent). */
+  private readonly onPosterEvent?: DemoPosterEventHandler;
   /** Static root demo PNGs are written under. */
   private readonly staticDir: string;
   /** Resolved static root — containment anchor for best-effort PNG cleanup
@@ -167,6 +204,13 @@ export class DemoHub {
    *  real pipeline. Cleared for a room's players on endDemo (F7).
    */
   private readonly cooldowns = new Map<string, number>();
+  /** Per-PLAYER-token poster RETRY cooldown anchors (unix ms) — stamped ONLY
+   *  in the poster job's FAILURE path (F1: poster AI calls bypass the per-game
+   *  budget, so unbounded retries would be unbounded spend). A first-ever
+   *  request is never blocked and a READY poster is never re-blocked (the
+   *  alreadyReady branch handles that). Cleared per player on leave (F4) and
+   *  on endDemo, alongside the submission cooldowns. */
+  private readonly posterRetryAt = new Map<string, number>();
   /** Per-playerToken submission chains (F2): serializes submitPrompt so the
    *  limit checks + item creation are ATOMIC per player — a burst of
    *  concurrent demo:prompt messages cannot slip past cooldown / inflight /
@@ -184,6 +228,7 @@ export class DemoHub {
       this.graceMs = opts.graceMs ?? 60_000;
       this.onPlayersChanged = opts.onPlayersChanged;
       this.onStickerEvent = opts.onStickerEvent;
+      this.onPosterEvent = opts.onPosterEvent;
     }
     this.staticDir = typeof opts === "function" ? DEFAULT_DEMO_STATIC_DIR : (opts.staticDir ?? DEFAULT_DEMO_STATIC_DIR);
     this.staticRoot = path.resolve(this.staticDir);
@@ -204,6 +249,7 @@ export class DemoHub {
       variations: this.loadVariations(),
       players: new Map(),
       items: new Map(),
+      posters: new Map(),
       graceTimers: new Map(),
     });
     return id;
@@ -255,7 +301,9 @@ export class DemoHub {
     return { ok: true, playerToken: token, playerNumber, greeting: player.greeting, capacity: MAX_DEMO_PLAYERS };
   }
 
-  /** Leave a room — idempotent (unknown token is a no-op success). */
+  /** Leave a room — idempotent (unknown token is a no-op success). Also drops
+   *  the player's per-token poster state and cooldown/retry anchors (F4):
+   *  tokens are room-local, so nothing may outlive the slot. */
   leavePlayer(id: string, playerToken: string): void {
     const room = this.rooms.get(id);
     if (!room) return;
@@ -265,6 +313,9 @@ export class DemoHub {
       room.graceTimers.delete(playerToken);
     }
     room.players.delete(playerToken);
+    room.posters.delete(playerToken);
+    this.cooldowns.delete(playerToken);
+    this.posterRetryAt.delete(playerToken);
   }
 
   /** Player socket dropped: hold their slot for the grace window, then free it. */
@@ -294,7 +345,10 @@ export class DemoHub {
     for (const timer of room.graceTimers.values()) clearTimeout(timer);
     room.graceTimers.clear();
     this.deleteDemoFiles(room);
-    for (const token of room.players.keys()) this.cooldowns.delete(token);
+    for (const token of room.players.keys()) {
+      this.cooldowns.delete(token);
+      this.posterRetryAt.delete(token); // F1: no retry anchor outlives the room
+    }
     this.rooms.delete(id);
   }
 
@@ -419,27 +473,35 @@ export class DemoHub {
         this.deleteStickerFile(sticker.imageUrl);
         return;
       }
-      live.status = "ready";
-      live.imageUrl = sticker.imageUrl;
-      live.width = sticker.width;
-      live.height = sticker.height;
-      // Slot index = this player's READY-sticker count BEFORE this one.
+      // F3: validate the payload BEFORE mutating the live state — a schema
+      // failure must reach the catch below as a failure (status is still
+      // "generating", so it commits to "failed" + a sticker:failed event)
+      // instead of silently dropping a half-mutated, schema-invalid item.
+      // Slot index = this player's READY-sticker count BEFORE this one (live
+      // is still "generating", so it is not counted — the same number the old
+      // post-mutation `length - 1` produced).
       const index = [...room.items.values()].filter(
         (i) => i.playerNumber === live.playerNumber && i.status === "ready",
-      ).length - 1;
-      live.placement = demoPlacementFor(index, live.width);
+      ).length;
+      const placement = demoPlacementFor(index, sticker.width);
       const payload = {
         itemId: live.itemId,
-        imageUrl: live.imageUrl,
-        width: live.width,
-        height: live.height,
-        placement: live.placement,
+        imageUrl: sticker.imageUrl,
+        width: sticker.width,
+        height: sticker.height,
+        placement,
         playerNumber: live.playerNumber,
       };
       const parsed = demoStickerSchema.safeParse(payload);
       if (!parsed.success) {
         throw new Error(`generated sticker payload failed schema validation: ${parsed.error.message}`);
       }
+      // Validation passed → commit the live mutation.
+      live.status = "ready";
+      live.imageUrl = sticker.imageUrl;
+      live.width = sticker.width;
+      live.height = sticker.height;
+      live.placement = placement;
       this.onStickerEvent?.(demoId, "demo:sticker:ready", parsed.data);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
@@ -474,12 +536,176 @@ export class DemoHub {
     void rm(abs, { force: true }).catch(() => undefined); // best-effort, never throws
   }
 
+  // ---------------------------------------------------------------------------
+  // Demo AI poster (poster step — one per player)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Request the player's AI montage poster. Dedup/retry contract (all states
+   * live on the room's posters map):
+   *  - room/player unknown → { ok:false, code:"unknown_demo" };
+   *  - no READY sticker on the player's card → { ok:false, code:"no_stickers" }
+   *    (the poster needs something to montage);
+   *  - already generating → { ok:true, status:"generating" } — NO second job;
+   *  - already ready → { ok:true, status:"alreadyReady" } — no regeneration;
+   *    the ack carries the schema-valid READY poster payload when available
+   *    (F5) so the client can restore the ready face without a fresh event;
+   *  - none | failed → cooldown-gated (F1: a FAILED job re-fires only after
+   *    DEMO_POSTER_RETRY_COOLDOWN_MS — the anchor is stamped ONLY in the
+   *    failure path, so a first-ever request is never blocked), then set
+   *    "generating" and fire-and-forget runPosterJob.
+   * The outcome arrives via onPosterEvent (demo:poster:ready / :failed).
+   */
+  requestPoster(demoId: string, playerToken: string, now: number = Date.now()): DemoPosterRequestResult {
+    const room = this.rooms.get(demoId);
+    const player = room?.players.get(playerToken);
+    if (!room || !player) return { ok: false, code: "unknown_demo" };
+
+    // At least one READY sticker — the poster montages the player's sticker
+    // prompts (same subjects list shape as the real pipeline's stagedInputs).
+    const readyStickers = [...room.items.values()].filter(
+      (i) => i.playerNumber === player.playerNumber && i.status === "ready",
+    );
+    if (readyStickers.length < 1) return { ok: false, code: "no_stickers" };
+
+    const existing = room.posters.get(playerToken);
+    if (existing?.status === "generating") return { ok: true, status: "generating" };
+    if (existing?.status === "ready") {
+      const poster = this.posterFor(demoId, playerToken);
+      return poster ? { ok: true, status: "alreadyReady", poster } : { ok: true, status: "alreadyReady" };
+    }
+
+    // F1: a failed poster re-fires only after the retry cooldown — poster AI
+    // calls run WITHOUT a gameId (budget bypass), so this is the spend guard.
+    const until = this.posterRetryAt.get(playerToken);
+    if (until !== undefined && until > now) {
+      return { ok: false, code: "cooldown", retryMs: Math.max(0, until - now) };
+    }
+
+    room.posters.set(playerToken, { status: "generating" });
+    this.runPosterJob(demoId, playerToken);
+    return { ok: true, status: "generating" };
+  }
+
+  /**
+   * Fire-and-forget poster generation for one player. Never throws;
+   * outcomes are reported through onPosterEvent (only while the room still
+   * exists — ended/TTL-pruned rooms drop silently, with the just-written
+   * PNG deleted so no orphan remains).
+   */
+  private runPosterJob(demoId: string, playerToken: string): void {
+    void this.runPosterJobInner(demoId, playerToken);
+  }
+
+  private async runPosterJobInner(demoId: string, playerToken: string): Promise<void> {
+    // RE-READ the freshest state at FIRE time: the player's greeting and their
+    // current READY sticker prompts (a sticker that finished between the
+    // request and this point is included).
+    const room = this.rooms.get(demoId);
+    const player = room?.players.get(playerToken);
+    if (!room || !player) return; // room/player gone between request and fire → abort silently
+    const playerNumber = player.playerNumber;
+    const subjects = [...room.items.values()]
+      .filter((i) => i.playerNumber === playerNumber && i.status === "ready")
+      .map((i) => i.prompt);
+    const fileName = `poster-${playerNumber}-${randomBytes(4).toString("hex")}.png`;
+    try {
+      if (subjects.length === 0) {
+        // Defensive: the no_stickers guard passed at request time, but the
+        // ready set somehow emptied (never happens while the room lives).
+        throw new Error("no ready stickers to montage");
+      }
+      const poster = await generateDemoPoster(
+        this.ai,
+        { greeting: player.greeting, subjects },
+        this.staticDir,
+        fileName,
+      );
+      // The room may have ended (demo:end / TTL prune) while generating —
+      // re-check BEFORE reporting, delete the just-written PNG (no orphans)
+      // and drop silently.
+      const liveRoom = this.rooms.get(demoId);
+      const livePlayer = liveRoom?.players.get(playerToken);
+      const live = liveRoom?.posters.get(playerToken);
+      if (!liveRoom || !livePlayer || !live || live.status !== "generating") {
+        this.deleteStickerFile(poster.imageUrl);
+        return;
+      }
+      // F3: validate the payload BEFORE mutating the live state (same rule as
+      // runStickerJob) — a schema failure must reach the catch as a failure
+      // (status still "generating" → committed to "failed" + a :failed event)
+      // instead of leaving a zombie "ready" state with the file deleted.
+      const payload = {
+        playerNumber,
+        imageUrl: poster.imageUrl,
+        width: poster.width,
+        height: poster.height,
+      };
+      const parsed = demoPosterImageSchema.safeParse(payload);
+      if (!parsed.success) {
+        throw new Error(`generated poster payload failed schema validation: ${parsed.error.message}`);
+      }
+      // Validation passed → re-check the room BEFORE committing/reporting.
+      const commitRoom = this.rooms.get(demoId);
+      const commitPlayer = commitRoom?.players.get(playerToken);
+      const commitState = commitRoom?.posters.get(playerToken);
+      if (!commitRoom || !commitPlayer || !commitState || commitState.status !== "generating") {
+        this.deleteStickerFile(poster.imageUrl);
+        return;
+      }
+      commitState.status = "ready";
+      commitState.imageUrl = poster.imageUrl;
+      commitState.width = poster.width;
+      commitState.height = poster.height;
+      this.onPosterEvent?.(demoId, "demo:poster:ready", parsed.data);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      // eslint-disable-next-line no-console
+      console.warn(`[demo-hub] poster generation failed (${demoId}/${playerToken}): ${detail}`);
+      // The chain can throw AFTER writing the PNG — best-effort delete
+      // whatever landed (no-op with force:true when nothing was written).
+      this.deleteStickerFile(`/static/demo/${fileName}`);
+      const liveRoom = this.rooms.get(demoId);
+      const live = liveRoom?.posters.get(playerToken);
+      if (!liveRoom || !live || live.status !== "generating") return; // pruned/ended → silent drop
+      live.status = "failed";
+      // F1: stamp the retry cooldown ONLY here — the failure path. A first-ever
+      // request never sees an anchor; a READY poster is never re-blocked.
+      this.posterRetryAt.set(playerToken, Date.now() + DEMO_POSTER_RETRY_COOLDOWN_MS);
+      this.onPosterEvent?.(demoId, "demo:poster:failed", { demoId, playerNumber });
+    }
+  }
+
+  /**
+   * Rejoin recovery: the player's READY poster as a demoPosterImageSchema-
+   * shaped payload (for the demo:join ack). Unknown room/token / not ready →
+   * null. Defensive re-validation mirrors stickerListFor.
+   */
+  posterFor(demoId: string, playerToken: string): DemoPosterImage | null {
+    const room = this.rooms.get(demoId);
+    const player = room?.players.get(playerToken);
+    const poster = room?.posters.get(playerToken);
+    if (!room || !player || !poster || poster.status !== "ready" || !poster.imageUrl) return null;
+    const parsed = demoPosterImageSchema.safeParse({
+      playerNumber: player.playerNumber,
+      imageUrl: poster.imageUrl,
+      width: poster.width,
+      height: poster.height,
+    });
+    return parsed.success ? parsed.data : null;
+  }
+
   /** Delete every READY sticker PNG of a room (endDemo / TTL prune / endAll).
    *  Fire-and-forget: demo teardown never blocks or fails on fs errors. */
   private deleteDemoFiles(room: DemoRoom): void {
     for (const item of room.items.values()) {
       if (item.status !== "ready" || !item.imageUrl) continue;
       this.deleteStickerFile(item.imageUrl);
+    }
+    // The AI poster is a static PNG in the same dir — deleted on teardown too.
+    for (const poster of room.posters.values()) {
+      if (poster.status !== "ready" || !poster.imageUrl) continue;
+      this.deleteStickerFile(poster.imageUrl);
     }
   }
 

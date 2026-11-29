@@ -5,12 +5,16 @@
  * schemas; every client→server call is acked `{ ok, ... }` in the same style
  * as ws/server.ts.
  *
- * Events (client→server): demo:gm, demo:join, demo:leave, demo:end, demo:prompt
+ * Events (client→server): demo:gm, demo:join, demo:leave, demo:end, demo:prompt,
+ *                         demo:poster
  * Events (server→client): demo:state { demoId, joined, capacity },
  *                         demo:ended { demoId },
  *                         demo:sticker:ready { itemId, imageUrl, width, height,
  *                                              placement, playerNumber },
- *                         demo:sticker:failed { demoId, itemId, playerNumber }
+ *                         demo:sticker:failed { demoId, itemId, playerNumber },
+ *                         demo:poster:ready { playerNumber, imageUrl, width,
+ *                                             height },
+ *                         demo:poster:failed { demoId, playerNumber }
  */
 
 import type { Server, Socket } from "socket.io";
@@ -23,6 +27,8 @@ import {
   demoGmSchema,
   demoJoinSchema,
   demoLeaveSchema,
+  demoPosterImageSchema,
+  demoPosterSchema,
   demoPromptSchema,
   demoStickerSchema,
   type DemoSticker,
@@ -30,7 +36,13 @@ import {
 
 import { GM_COOKIE_NAME, isGmAuthEnabled, isValidGmCookieValue } from "../auth/gm-auth";
 import { parseCookies } from "../ws/auth";
-import type { DemoHub, DemoSubmitResult, DemoStickerEvent } from "./demo-hub";
+import type {
+  DemoHub,
+  DemoPosterEvent,
+  DemoPosterRequestResult,
+  DemoSubmitResult,
+  DemoStickerEvent,
+} from "./demo-hub";
 
 /** Per-socket demo state (socket.data is untyped `any` in socket.io). */
 interface DemoSocketData {
@@ -103,7 +115,24 @@ function demoPromptErrorMessage(res: Extract<DemoSubmitResult, { ok: false }>): 
 }
 
 /**
- * Relay one hub sticker-lifecycle event to the /demo room. Defensive: the
+ * Friendly failure copy for a failed demo:poster submission — mirrors the
+ * sticker copy style (see demoPromptErrorMessage).
+ */
+function demoPosterErrorMessage(res: Extract<DemoPosterRequestResult, { ok: false }>): string {
+  switch (res.code) {
+    case "unknown_demo":
+      return "This demo no longer exists";
+    case "no_stickers":
+      return "Add a sticker first — the AI poster needs something to work with.";
+    case "cooldown":
+      // F1: the retry window after a FAILED poster — n recomputed server-side
+      // from retryMs, same as the sticker cooldown copy.
+      return `Easy! The poster needs a breather — try again in ${Math.ceil(res.retryMs / 1000)}s.`;
+  }
+}
+
+/**
+ * Relay one hub poster-lifecycle event to the /demo room. Defensive: the
  * room must still exist, and the READY payload must match the shared demo
  * sticker schema (safeParse — a mismatch is skipped, never emitted).
  */
@@ -116,6 +145,25 @@ export function relayDemoStickerEvent(
 ): void {
   if (!hub.get(demoId)) return; // ended / TTL-pruned → drop
   if (event === "demo:sticker:ready" && !demoStickerSchema.safeParse(payload).success) return;
+  io.of("/demo").to(`demo:${demoId}`).emit(event, payload);
+}
+
+/**
+ * Relay one hub POSTER-lifecycle event to the /demo room. Same defensive
+ * shape as relayDemoStickerEvent: the room must still exist, and the READY
+ * payload must match the shared demo poster image schema (safeParse — a
+ * mismatch is skipped, never emitted). Failed events pass through shapeless
+ * ({ demoId, playerNumber }).
+ */
+export function relayDemoPosterEvent(
+  io: Server,
+  hub: DemoHub,
+  demoId: string,
+  event: DemoPosterEvent,
+  payload: unknown,
+): void {
+  if (!hub.get(demoId)) return; // ended / TTL-pruned → drop
+  if (event === "demo:poster:ready" && !demoPosterImageSchema.safeParse(payload).success) return;
   io.of("/demo").to(`demo:${demoId}`).emit(event, payload);
 }
 
@@ -190,6 +238,8 @@ export function registerDemoHandlers(io: Server, hub: DemoHub): void {
         capacity: result.capacity,
         // Rejoin recovery: this player's READY stickers so far.
         stickers: hub.stickerListFor(demoId, result.playerToken),
+        // Rejoin recovery: this player's READY poster, if any (null otherwise).
+        poster: hub.posterFor(demoId, result.playerToken) ?? null,
       });
       broadcastState(demoId);
     });
@@ -219,6 +269,34 @@ export function registerDemoHandlers(io: Server, hub: DemoHub): void {
       // (wired in server.ts → relayDemoStickerEvent).
       hub.generateSticker(demoId, result.itemId);
       ackOk(ack, { itemId: result.itemId });
+    });
+
+    // -- Player requests the AI poster --------------------------------------------
+    socket.on("demo:poster", (raw: unknown, ack?: unknown) => {
+      const parsed = demoPosterSchema.safeParse(raw);
+      if (!parsed.success) {
+        ackFail(ack, "bad_payload", "Invalid demo:poster payload");
+        return;
+      }
+      const { demoId, playerToken } = parsed.data;
+      // Identity hardening (F6), same rule as demo:prompt: the payload's
+      // demo/player pair must match the session this socket established at
+      // demo:join — a foreign (or not-joined) socket may never act under
+      // someone else's token.
+      if (data.demoId !== demoId || data.playerToken !== playerToken) {
+        ackFail(ack, "forbidden", "Join the demo first.");
+        return;
+      }
+      const result = hub.requestPoster(demoId, playerToken);
+      if (!result.ok) {
+        ackFail(ack, result.code, demoPosterErrorMessage(result));
+        return;
+      }
+      // The outcome arrives as demo:poster:ready / demo:poster:failed via
+      // onPosterEvent (wired in server.ts → relayDemoPosterEvent). On
+      // alreadyReady the ack carries the READY poster payload (F5) so the
+      // client can restore the ready face without a fresh event.
+      ackOk(ack, { status: result.status, ...(result.poster ? { poster: result.poster } : {}) });
     });
 
     // -- Player leaves ------------------------------------------------------------

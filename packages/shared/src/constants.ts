@@ -32,6 +32,10 @@ export const MAX_DEMO_STICKERS_PER_CARD = 5;
 export const DEMO_COOLDOWN_MS = 5000;
 /** Maximum concurrently generating demo stickers per demo player. */
 export const DEMO_MAX_INFLIGHT = 2;
+/** Cooldown (ms) before a demo player may re-request a FAILED AI poster —
+ *  poster AI calls bypass the per-game budget (no gameId), so unbounded
+ *  retries would be unbounded spend (see demo-hub.ts requestPoster). */
+export const DEMO_POSTER_RETRY_COOLDOWN_MS = 30_000;
 
 // ---------------------------------------------------------------------------
 // GM-configurable runtime limits — these are the DEFAULTS the GM can override

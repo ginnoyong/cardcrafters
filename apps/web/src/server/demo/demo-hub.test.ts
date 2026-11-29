@@ -11,7 +11,7 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { DEMO_TTL_MS, MAX_DEMO_PLAYERS } from "@cardcrafters/shared";
+import { DEMO_POSTER_RETRY_COOLDOWN_MS, DEMO_TTL_MS, MAX_DEMO_PLAYERS } from "@cardcrafters/shared";
 
 import { drawMockSticker } from "../ai/mock-provider";
 import {
@@ -257,8 +257,9 @@ interface RecordedStickerEvent {
 interface StubAiOptions {
   /** moderation outcome: undefined = safe; "error" = AI failure; else custom. */
   moderation?: { safe: boolean; category?: string; reason?: string } | "error";
-  /** item_image outcome: "ok" (mock PNG), "fail" (throws), "hang" (never settles). */
-  itemImage?: "ok" | "fail" | "hang";
+  /** item_image outcome: "ok" (mock PNG), "fail" (throws), "hang" (never
+   *  settles), "corrupt" (undecodable bytes + negative reported dims — F3). */
+  itemImage?: "ok" | "fail" | "hang" | "corrupt";
 }
 
 function stickerAi(opts: StubAiOptions = {}): DemoAi {
@@ -275,6 +276,19 @@ function stickerAi(opts: StubAiOptions = {}): DemoAi {
       if (task === "item_image") {
         if (opts.itemImage === "fail") throw new Error("image chain down");
         if (opts.itemImage === "hang") return new Promise(() => undefined); // never settles
+        if (opts.itemImage === "corrupt") {
+          // F3: undecodable bytes AND negative reported dims — the post-process
+          // steps are fail-open, so the corrupt buffer reaches the dims guard.
+          return {
+            data: {},
+            model: "stub/item_image",
+            latencyMs: 0,
+            imageBase64: Buffer.from("corrupt sticker bytes — not an image").toString("base64"),
+            imageMime: "image/png",
+            imageWidth: -5,
+            imageHeight: 1067,
+          };
+        }
         const { base64 } = drawMockSticker(String(input.prompt ?? "sticker"));
         return {
           data: {},
@@ -336,6 +350,11 @@ async function listDemoFiles(staticDir: string): Promise<string[]> {
 /** White-box access to the hub's private cooldown map (F7 test only). */
 function cooldownsOf(hub: DemoHub): Map<string, number> {
   return (hub as unknown as { cooldowns: Map<string, number> }).cooldowns;
+}
+
+/** White-box access to the hub's private POSTER retry-cooldown map (F4 test). */
+function posterRetryAtOf(hub: DemoHub): Map<string, number> {
+  return (hub as unknown as { posterRetryAt: Map<string, number> }).posterRetryAt;
 }
 
 async function waitReady(hub: DemoHub, id: string, token: string, n: number): Promise<void> {
@@ -523,6 +542,32 @@ describe("DemoHub stickers", () => {
     }
   });
 
+  it("F3: item_image returning corrupt bytes with negative dims → sticker:failed, no file left, slot freed", async () => {
+    const s = await stickerHub(stickerAi({ itemImage: "corrupt" }));
+    try {
+      const id = s.hub.createDemo();
+      const p = await joinOk(s.hub, id);
+      const res = await submitOk(s.hub, id, p.playerToken, "a red dog", 1000);
+      s.hub.generateSticker(id, res.itemId);
+      await vi.waitFor(() => expect(s.events.some((e) => e.event === "demo:sticker:failed")).toBe(true), {
+        timeout: 5000,
+        interval: 20,
+      });
+      expect(s.events.some((e) => e.event === "demo:sticker:ready")).toBe(false);
+      expect(readyCount(s.hub, id, p.playerToken)).toBe(0);
+      // The dims guard rejects the corrupt output AFTER the pipeline wrote its
+      // (garbage) file — the hub's failure path deletes it again: no orphan.
+      await vi.waitFor(async () => expect(await listDemoFiles(s.staticDir)).toEqual([]), {
+        timeout: 5000,
+        interval: 20,
+      });
+      // Inflight freed → the next prompt (after cooldown) is accepted.
+      await expect(s.hub.submitPrompt(id, p.playerToken, "a blue cat", 7000)).resolves.toMatchObject({ ok: true });
+    } finally {
+      await s.cleanup();
+    }
+  });
+
   it("ended room → generateSticker drops silently (no throw, no event)", async () => {
     const s = await stickerHub();
     try {
@@ -694,4 +739,518 @@ describe("DemoHub stickers", () => {
     await new Promise((r) => setTimeout(r, 30));
     expect(fired).toEqual([id]);
   });
+});
+
+// ---------------------------------------------------------------------------
+// AI poster (poster step) — requestPoster / runPosterJob / posterFor against
+// a stub AI (montage_prompt + montage_image outcomes, gating, call counting).
+// ---------------------------------------------------------------------------
+
+interface RecordedPosterEvent {
+  demoId: string;
+  event: "demo:poster:ready" | "demo:poster:failed";
+  payload: unknown;
+}
+
+interface PosterAiOptions {
+  /** Fail the first N montage_image calls (then succeed). */
+  failFirstMontageImages?: number;
+  /** Gate every montage_image call until the promise resolves. */
+  gate?: Promise<void>;
+  /** montage_image returns undecodable bytes + negative reported dims (F3). */
+  corruptMontageImage?: boolean;
+}
+
+/** Stub AI covering the sticker tasks AND the poster tasks, with counters. */
+function posterAi(opts: PosterAiOptions, counters: { montageImageCalls: number }): DemoAi {
+  let failures = opts.failFirstMontageImages ?? 0;
+  return {
+    run: async (task: string, input: Record<string, unknown>) => {
+      if (task === "greeting_variations") {
+        return { data: { variations: FIVE }, model: "stub/demo", latencyMs: 0 };
+      }
+      if (task === "moderation") {
+        return { data: { safe: true, category: "none", reason: "" }, model: "stub/moderation", latencyMs: 0 };
+      }
+      if (task === "item_image") {
+        const { base64 } = drawMockSticker(String(input.prompt ?? "sticker"));
+        return {
+          data: {},
+          model: "stub/item_image",
+          latencyMs: 0,
+          imageBase64: base64,
+          imageMime: "image/png",
+          imageWidth: 256,
+          imageHeight: 256,
+        };
+      }
+      if (task === "montage_prompt") {
+        const subjects = Array.isArray(input.subjects) ? input.subjects.map(String) : [];
+        return {
+          data: { prompt: `A joyful poster featuring ${subjects.join(", ")}` },
+          model: "stub/montage_prompt",
+          latencyMs: 0,
+        };
+      }
+      if (task === "montage_image") {
+        counters.montageImageCalls++;
+        if (opts.gate) await opts.gate;
+        if (failures > 0) {
+          failures--;
+          throw new Error("poster chain down");
+        }
+        if (opts.corruptMontageImage) {
+          // F3: undecodable bytes + negative reported dims — normalization
+          // throws on the undecodable bytes before any file is written (and
+          // the dims guard would reject the negative dims regardless).
+          return {
+            data: {},
+            model: "stub/montage_image",
+            latencyMs: 0,
+            imageBase64: Buffer.from("corrupt poster bytes — not an image").toString("base64"),
+            imageMime: "image/png",
+            imageWidth: -5,
+            imageHeight: 1067,
+          };
+        }
+        const { base64 } = drawMockSticker("poster body");
+        return {
+          data: {},
+          model: "stub/montage_image",
+          latencyMs: 0,
+          imageBase64: base64,
+          imageMime: "image/png",
+          imageWidth: 256,
+          imageHeight: 256,
+        };
+      }
+      throw new Error(`unexpected AI task: ${task}`);
+    },
+  };
+}
+
+interface PosterSetup {
+  hub: DemoHub;
+  posterEvents: RecordedPosterEvent[];
+  staticDir: string;
+  counters: { montageImageCalls: number };
+  cleanup: () => Promise<void>;
+}
+
+async function posterHub(ai: DemoAi, graceMs = 30): Promise<PosterSetup> {
+  const staticDir = await mkdtemp(path.join(tmpdir(), "cc-demo-poster-"));
+  stickerTempDirs.push(staticDir);
+  const posterEvents: RecordedPosterEvent[] = [];
+  const counters = { montageImageCalls: 0 };
+  const hub = new DemoHub(ai, {
+    graceMs,
+    staticDir,
+    onPosterEvent: (demoId, event, payload) => posterEvents.push({ demoId, event, payload }),
+  });
+  return { hub, posterEvents, staticDir, counters, cleanup: () => rm(staticDir, { recursive: true, force: true }) };
+}
+
+/** 8 hex chars — seed ids only need to be unique-ish within a test. */
+function randomHex(): string {
+  return Math.random().toString(16).slice(2, 10).padEnd(8, "0");
+}
+
+/** Seed one READY sticker for a player directly into the room's items map. */
+function seedReadySticker(hub: DemoHub, id: string, token: string, playerNumber: number, prompt: string): void {
+  const room = hub.get(id)!;
+  room.items.set(`seed-${token}-${prompt}`, {
+    itemId: `seed${randomHex()}`,
+    playerNumber,
+    prompt,
+    status: "ready",
+    imageUrl: `/static/demo/seed-${randomHex()}.png`,
+    width: 256,
+    height: 256,
+  });
+}
+
+/** White-box: the player's raw poster status (posterFor hides "failed"). */
+function posterStatus(hub: DemoHub, id: string, token: string): string | undefined {
+  return (hub as unknown as { rooms: Map<string, { posters: Map<string, { status: string }> }> })
+    .rooms.get(id)?.posters.get(token)?.status;
+}
+
+describe("DemoHub posters", () => {
+  it("no READY stickers → {ok:false, code:'no_stickers'}, no AI poster call", async () => {
+    const counters = { montageImageCalls: 0 };
+    const s = await posterHub(posterAi({}, counters));
+    try {
+      const id = s.hub.createDemo();
+      const p = await joinOk(s.hub, id);
+      // requestPoster is SYNCHRONOUS — plain toEqual, no .resolves.
+      expect(s.hub.requestPoster(id, p.playerToken)).toEqual({
+        ok: false,
+        code: "no_stickers",
+      });
+      expect(counters.montageImageCalls).toBe(0);
+      // Unknown demo → unknown_demo too.
+      expect(s.hub.requestPoster("zzzzzz", p.playerToken)).toEqual({
+        ok: false,
+        code: "unknown_demo",
+      });
+    } finally {
+      await s.cleanup();
+    }
+  });
+
+  it("in-flight dedup: a second request while generating acks generating and does NOT re-fire the job", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const counters = { montageImageCalls: 0 };
+    const s = await posterHub(posterAi({ gate }, counters));
+    try {
+      const id = s.hub.createDemo();
+      const p = await joinOk(s.hub, id);
+      seedReadySticker(s.hub, id, p.playerToken, p.playerNumber, "a red dog");
+      const first = await s.hub.requestPoster(id, p.playerToken);
+      expect(first).toEqual({ ok: true, status: "generating" });
+      // The montage_image call is parked inside the gate → still generating.
+      await new Promise((r) => setTimeout(r, 20));
+      expect(counters.montageImageCalls).toBe(1);
+      const second = await s.hub.requestPoster(id, p.playerToken);
+      expect(second).toEqual({ ok: true, status: "generating" });
+      release();
+      await vi.waitFor(() => expect(posterStatus(s.hub, id, p.playerToken)).toBe("ready"), {
+        timeout: 5000,
+        interval: 20,
+      });
+      // Exactly ONE montage_image call despite the duplicate request.
+      expect(counters.montageImageCalls).toBe(1);
+      expect(s.posterEvents.filter((e) => e.event === "demo:poster:ready")).toHaveLength(1);
+    } finally {
+      release();
+      await s.cleanup();
+    }
+  });
+
+  it("ready dedup: a request after the poster is READY acks alreadyReady WITH the poster payload (F5) without regenerating", async () => {
+    const counters = { montageImageCalls: 0 };
+    const s = await posterHub(posterAi({}, counters));
+    try {
+      const id = s.hub.createDemo();
+      const p = await joinOk(s.hub, id);
+      seedReadySticker(s.hub, id, p.playerToken, p.playerNumber, "a red dog");
+      expect(await s.hub.requestPoster(id, p.playerToken)).toEqual({ ok: true, status: "generating" });
+      await vi.waitFor(() => expect(posterStatus(s.hub, id, p.playerToken)).toBe("ready"), {
+        timeout: 5000,
+        interval: 20,
+      });
+      const again = await s.hub.requestPoster(id, p.playerToken);
+      expect(again.ok).toBe(true);
+      if (again.ok) {
+        expect(again.status).toBe("alreadyReady");
+        // F5: the ack carries the schema-valid READY poster payload.
+        expect(again.poster).toMatchObject({ playerNumber: p.playerNumber });
+        expect(again.poster!.imageUrl.startsWith("/static/demo/poster-1-")).toBe(true);
+        expect(again.poster!.width).toBeGreaterThan(0);
+      }
+      expect(counters.montageImageCalls).toBe(1);
+      expect(s.posterEvents).toHaveLength(1);
+    } finally {
+      await s.cleanup();
+    }
+  });
+
+  it("retry-after-failed: an immediate retry cooldown-acks, then succeeds once the F1 window passes", async () => {
+    const counters = { montageImageCalls: 0 };
+    const s = await posterHub(posterAi({ failFirstMontageImages: 1 }, counters));
+    try {
+      const id = s.hub.createDemo();
+      const p = await joinOk(s.hub, id);
+      seedReadySticker(s.hub, id, p.playerToken, p.playerNumber, "a red dog");
+      const t0 = Date.now();
+      // First-ever request: never cooldown-blocked (the anchor is stamped
+      // ONLY in the failure path).
+      expect(await s.hub.requestPoster(id, p.playerToken, t0)).toEqual({ ok: true, status: "generating" });
+      await vi.waitFor(() => expect(posterStatus(s.hub, id, p.playerToken)).toBe("failed"), {
+        timeout: 5000,
+        interval: 20,
+      });
+      const failed = s.posterEvents.find((e) => e.event === "demo:poster:failed");
+      expect(failed?.payload).toEqual({ demoId: id, playerNumber: p.playerNumber });
+
+      // An immediate retry is cooldown-blocked (unbounded retries would
+      // bypass the per-game AI budget).
+      const blocked = await s.hub.requestPoster(id, p.playerToken, t0 + 1000);
+      expect(blocked.ok).toBe(false);
+      if (!blocked.ok) {
+        expect(blocked.code).toBe("cooldown");
+        if (blocked.code === "cooldown") {
+          // ≈ DEMO_POSTER_RETRY_COOLDOWN_MS − 1 s (the failure stamped ≈ t0).
+          expect(blocked.retryMs).toBeGreaterThan(DEMO_POSTER_RETRY_COOLDOWN_MS - 5_000);
+          expect(blocked.retryMs).toBeLessThanOrEqual(DEMO_POSTER_RETRY_COOLDOWN_MS);
+        }
+      }
+      expect(counters.montageImageCalls).toBe(1); // no AI call while blocked
+
+      // After the window passes the retry re-fires the whole poster job.
+      expect(
+        await s.hub.requestPoster(id, p.playerToken, t0 + DEMO_POSTER_RETRY_COOLDOWN_MS + 1000),
+      ).toEqual({ ok: true, status: "generating" });
+      await vi.waitFor(() => expect(posterStatus(s.hub, id, p.playerToken)).toBe("ready"), {
+        timeout: 5000,
+        interval: 20,
+      });
+      expect(counters.montageImageCalls).toBe(2);
+      expect(s.posterEvents.filter((e) => e.event === "demo:poster:ready")).toHaveLength(1);
+    } finally {
+      await s.cleanup();
+    }
+  });
+
+  it("endDemo deletes the READY poster file (alongside the sticker PNGs)", async () => {
+    const counters = { montageImageCalls: 0 };
+    const s = await posterHub(posterAi({}, counters));
+    try {
+      const id = s.hub.createDemo();
+      const p = await joinOk(s.hub, id);
+      seedReadySticker(s.hub, id, p.playerToken, p.playerNumber, "a red dog");
+      expect(await s.hub.requestPoster(id, p.playerToken)).toEqual({ ok: true, status: "generating" });
+      await vi.waitFor(() => expect(posterStatus(s.hub, id, p.playerToken)).toBe("ready"), {
+        timeout: 5000,
+        interval: 20,
+      });
+      const files = await listDemoFiles(s.staticDir);
+      expect(files.some((f) => f.startsWith("poster-1-") && f.endsWith(".png"))).toBe(true);
+
+      s.hub.endDemo(id);
+      await vi.waitFor(async () => expect(await listDemoFiles(s.staticDir)).toEqual([]), {
+        timeout: 5000,
+        interval: 20,
+      });
+      expect(s.hub.posterFor(id, p.playerToken)).toBeNull();
+    } finally {
+      await s.cleanup();
+    }
+  }, 10_000);
+
+  it("room ended mid-generation → silent drop: file deleted, no poster event", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const counters = { montageImageCalls: 0 };
+    const s = await posterHub(posterAi({ gate }, counters));
+    try {
+      const id = s.hub.createDemo();
+      const p = await joinOk(s.hub, id);
+      seedReadySticker(s.hub, id, p.playerToken, p.playerNumber, "a patient dog");
+      expect(await s.hub.requestPoster(id, p.playerToken)).toEqual({ ok: true, status: "generating" });
+      await new Promise((r) => setTimeout(r, 20)); // let the job reach the gated call
+      expect(counters.montageImageCalls).toBe(1);
+      s.hub.endDemo(id);
+      release();
+      // The job completes AFTER the end: the just-written poster PNG is
+      // deleted (no orphan) and NO ready/failed event fires.
+      await vi.waitFor(async () => expect(await listDemoFiles(s.staticDir)).toEqual([]), {
+        timeout: 5000,
+        interval: 20,
+      });
+      expect(s.posterEvents).toEqual([]);
+    } finally {
+      release();
+      await s.cleanup();
+    }
+  }, 10_000);
+
+  it("posterFor returns the schema-valid ready state; unknown room/token/not-ready → null", async () => {
+    const counters = { montageImageCalls: 0 };
+    const s = await posterHub(posterAi({}, counters));
+    try {
+      const id = s.hub.createDemo();
+      const p = await joinOk(s.hub, id);
+      expect(s.hub.posterFor(id, p.playerToken)).toBeNull();
+      expect(s.hub.posterFor("zzzzzz", p.playerToken)).toBeNull();
+      expect(s.hub.posterFor(id, "deadbeef")).toBeNull();
+
+      seedReadySticker(s.hub, id, p.playerToken, p.playerNumber, "a red dog");
+      await s.hub.requestPoster(id, p.playerToken);
+      await vi.waitFor(() => expect(posterStatus(s.hub, id, p.playerToken)).toBe("ready"), {
+        timeout: 5000,
+        interval: 20,
+      });
+      const poster = s.hub.posterFor(id, p.playerToken);
+      expect(poster).toMatchObject({ playerNumber: p.playerNumber });
+      expect(poster!.imageUrl.startsWith("/static/demo/poster-1-")).toBe(true);
+      expect(poster!.imageUrl.endsWith(".png")).toBe(true);
+      expect(poster!.width).toBeGreaterThan(0);
+      expect(poster!.height).toBeGreaterThan(0);
+    } finally {
+      await s.cleanup();
+    }
+  }, 10_000);
+
+  it("F3: corrupt montage_image output (undecodable bytes, negative dims) → poster:failed, no file written", async () => {
+    const counters = { montageImageCalls: 0 };
+    const s = await posterHub(posterAi({ corruptMontageImage: true }, counters));
+    try {
+      const id = s.hub.createDemo();
+      const p = await joinOk(s.hub, id);
+      seedReadySticker(s.hub, id, p.playerToken, p.playerNumber, "a red dog");
+      expect(await s.hub.requestPoster(id, p.playerToken)).toEqual({ ok: true, status: "generating" });
+      await vi.waitFor(() => expect(posterStatus(s.hub, id, p.playerToken)).toBe("failed"), {
+        timeout: 5000,
+        interval: 20,
+      });
+      expect(s.posterEvents.some((e) => e.event === "demo:poster:failed")).toBe(true);
+      expect(s.posterEvents.some((e) => e.event === "demo:poster:ready")).toBe(false);
+      // Nothing usable landed on disk (the corrupt output is rejected before
+      // the write) and the hub's failure path deletes whatever did.
+      expect(await listDemoFiles(s.staticDir)).toEqual([]);
+      // "failed" is hidden from posterFor — the client just sees no poster.
+      expect(s.hub.posterFor(id, p.playerToken)).toBeNull();
+    } finally {
+      await s.cleanup();
+    }
+  });
+
+  it("F4: leavePlayer mid-generation drops the poster state, cooldown, and retry anchor — the settling job is a silent drop", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    let montageCalls = 0;
+    const ai: DemoAi = {
+      run: async (task, input) => {
+        if (task === "greeting_variations") {
+          return { data: { variations: FIVE }, model: "stub/demo", latencyMs: 0 };
+        }
+        if (task === "moderation") {
+          return { data: { safe: true, category: "none", reason: "" }, model: "stub/moderation", latencyMs: 0 };
+        }
+        if (task === "montage_prompt") {
+          const subjects = Array.isArray(input.subjects) ? input.subjects.map(String) : [];
+          return {
+            data: { prompt: `A joyful poster featuring ${subjects.join(", ")}` },
+            model: "stub/montage_prompt",
+            latencyMs: 0,
+          };
+        }
+        if (task === "montage_image") {
+          montageCalls++;
+          if (montageCalls === 1) throw new Error("poster chain down"); // stamps the F1 retry anchor
+          await gate; // park the SECOND job mid-generation
+          const { base64 } = drawMockSticker("poster body");
+          return {
+            data: {},
+            model: "stub/montage_image",
+            latencyMs: 0,
+            imageBase64: base64,
+            imageMime: "image/png",
+            imageWidth: 256,
+            imageHeight: 256,
+          };
+        }
+        throw new Error(`unexpected AI task: ${task}`);
+      },
+    };
+    const s = await posterHub(ai);
+    try {
+      const id = s.hub.createDemo();
+      const p = await joinOk(s.hub, id);
+      seedReadySticker(s.hub, id, p.playerToken, p.playerNumber, "a red dog");
+      // Stamp the SUBMISSION cooldown too — F4 clears both maps.
+      await expect(s.hub.submitPrompt(id, p.playerToken, "a blue cat", 1000)).resolves.toMatchObject({ ok: true });
+      expect(cooldownsOf(s.hub).get(p.playerToken)).toBeDefined();
+
+      // 1st request → fails → the F1 retry anchor is stamped.
+      expect(await s.hub.requestPoster(id, p.playerToken, 1000)).toEqual({ ok: true, status: "generating" });
+      await vi.waitFor(() => expect(posterStatus(s.hub, id, p.playerToken)).toBe("failed"), {
+        timeout: 5000,
+        interval: 20,
+      });
+      expect(posterRetryAtOf(s.hub).get(p.playerToken)).toBeDefined();
+
+      // 2nd request past the retry window → generating (parked in the gate).
+      // The failure stamp uses the real clock, so the injected `now` must be
+      // safely past it.
+      const tRetry = Date.now() + DEMO_POSTER_RETRY_COOLDOWN_MS + 1000;
+      expect(await s.hub.requestPoster(id, p.playerToken, tRetry)).toEqual({ ok: true, status: "generating" });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(montageCalls).toBe(2);
+
+      // Leave mid-generation: the posters entry, submission cooldown, and
+      // poster retry anchor are all dropped (tokens are room-local).
+      s.hub.leavePlayer(id, p.playerToken);
+      expect(s.hub.get(id)!.posters.has(p.playerToken)).toBe(false);
+      expect(cooldownsOf(s.hub).has(p.playerToken)).toBe(false);
+      expect(posterRetryAtOf(s.hub).has(p.playerToken)).toBe(false);
+      expect(s.hub.posterFor(id, p.playerToken)).toBeNull();
+
+      // The parked job settles AFTER the leave: the just-written poster PNG is
+      // deleted and NO ready/failed event fires — only the 1st job's failure
+      // is on record.
+      release();
+      await vi.waitFor(async () => expect(await listDemoFiles(s.staticDir)).toEqual([]), {
+        timeout: 5000,
+        interval: 20,
+      });
+      expect(s.posterEvents).toHaveLength(1);
+      expect(s.posterEvents[0]!.event).toBe("demo:poster:failed");
+    } finally {
+      release();
+      await s.cleanup();
+    }
+  }, 10_000);
+
+  it("F6: a corrupt stored poster state (negative dims) → posterFor returns null and the alreadyReady ack omits the payload", async () => {
+    const counters = { montageImageCalls: 0 };
+    const s = await posterHub(posterAi({}, counters));
+    try {
+      const id = s.hub.createDemo();
+      const p = await joinOk(s.hub, id);
+      seedReadySticker(s.hub, id, p.playerToken, p.playerNumber, "a red dog");
+      // Corrupt READY state seeded directly (negative dims — never producible
+      // by the validated pipeline, but posterFor must not leak it).
+      s.hub.get(id)!.posters.set(p.playerToken, {
+        status: "ready",
+        imageUrl: "/static/demo/poster-1-feedface.png",
+        width: -5,
+        height: 1067,
+      });
+      expect(s.hub.posterFor(id, p.playerToken)).toBeNull();
+      // The alreadyReady dedup still acks ok — but WITHOUT the poster payload
+      // (F5: the payload rides along only when the stored state is valid).
+      expect(await s.hub.requestPoster(id, p.playerToken)).toEqual({ ok: true, status: "alreadyReady" });
+      expect(counters.montageImageCalls).toBe(0); // no regeneration either
+    } finally {
+      await s.cleanup();
+    }
+  });
+
+  it("end-to-end through the real sticker flow: generateSticker → ready → requestPoster montages the player's sticker prompts", async () => {
+    const counters = { montageImageCalls: 0 };
+    const s = await posterHub(posterAi({}, counters));
+    try {
+      const id = s.hub.createDemo();
+      const p = await joinOk(s.hub, id);
+      const res = await submitOk(s.hub, id, p.playerToken, "a red balloon dog", 1000);
+      s.hub.generateSticker(id, res.itemId);
+      await waitReady(s.hub, id, p.playerToken, 1);
+
+      expect(await s.hub.requestPoster(id, p.playerToken)).toEqual({ ok: true, status: "generating" });
+      await vi.waitFor(() => expect(posterStatus(s.hub, id, p.playerToken)).toBe("ready"), {
+        timeout: 5000,
+        interval: 20,
+      });
+      const ready = s.posterEvents.find((e) => e.event === "demo:poster:ready");
+      expect(ready?.demoId).toBe(id);
+      const payload = ready?.payload as { playerNumber: number; imageUrl: string; width: number; height: number };
+      expect(payload.playerNumber).toBe(p.playerNumber);
+
+      expect(payload.imageUrl.startsWith("/static/demo/poster-1-")).toBe(true);
+      expect(payload.imageUrl.endsWith(".png")).toBe(true);
+      expect(payload.width).toBeGreaterThan(0);
+      expect(payload.height).toBeGreaterThan(0);
+    } finally {
+      await s.cleanup();
+    }
+  }, 10_000);
 });

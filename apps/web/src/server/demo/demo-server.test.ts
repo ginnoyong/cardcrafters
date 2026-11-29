@@ -13,7 +13,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { io as client } from "socket.io-client";
 import type { Socket as ClientSocket } from "socket.io-client";
 
-import { MAX_DEMO_STICKERS_PER_CARD, demoStickerSchema } from "@cardcrafters/shared";
+import {
+  MAX_DEMO_STICKERS_PER_CARD,
+  demoPosterImageSchema,
+  demoStickerSchema,
+} from "@cardcrafters/shared";
 
 import { createAiRouter, type AiRouter } from "../ai/router";
 import { createServer, type CardCraftersServer } from "../../../server";
@@ -573,5 +577,157 @@ describe("demo stickers over the live /demo socket (mock AI)", () => {
     expect(ack.ok).toBe(false);
     expect(ack.code).toBe("unknown_demo");
     expect(ack.error).toBe("This demo no longer exists");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Demo AI poster over the live /demo socket — full wiring through the REAL
+// mock AI router (mock montage_prompt + montage_image → real 800×1066 PNG
+// written under public/static/demo) and relayDemoPosterEvent. File cleanup
+// relies on the preExistingDemoFiles snapshot/cleanup in the hooks above.
+// ---------------------------------------------------------------------------
+
+describe("demo posters over the live /demo socket (mock AI)", () => {
+  it("demo:poster → ok ack {status:'generating'} → demo:poster:ready with a schema-valid payload; re-request acks alreadyReady", async () => {
+    const demoId = srv.demoHub.createDemo();
+    const player = connectDemo();
+    const joinAck = await emitAck<{ ok: boolean; playerToken?: string }>(player, "demo:join", { demoId });
+    expect(joinAck.ok).toBe(true);
+
+    // Get one READY sticker first (the poster montages the player's stickers)
+    // through the same prompt flow the sticker tests use.
+    const readyPromise = nextEvent<Record<string, unknown>>(player, "demo:sticker:ready");
+    const promptAck = await emitAck<{ ok: boolean; itemId?: string }>(
+      player,
+      "demo:prompt",
+      { demoId, playerToken: joinAck.playerToken, prompt: "a happy llama" },
+    );
+    expect(promptAck.ok).toBe(true);
+    await readyPromise;
+
+    const posterReadyPromise = nextEvent<Record<string, unknown>>(player, "demo:poster:ready");
+    const ack = await emitAck<{ ok: boolean; status?: string; error?: string; code?: string }>(
+      player,
+      "demo:poster",
+      { demoId, playerToken: joinAck.playerToken },
+    );
+    expect(ack).toEqual({ ok: true, status: "generating" });
+
+    const payload = await posterReadyPromise;
+    const parsed = demoPosterImageSchema.safeParse(payload);
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) throw new Error("ready payload failed demoPosterImageSchema");
+    expect(parsed.data.playerNumber).toBe(1);
+    expect(parsed.data.imageUrl).toMatch(/^\/static\/demo\/poster-1-[0-9a-f]{8}\.png$/);
+    expect(parsed.data.width).toBeGreaterThan(0);
+    expect(parsed.data.height).toBeGreaterThan(0);
+
+    // Dedup: a second request after READY acks alreadyReady (no regeneration)
+    // WITH the stored READY poster payload (F5) — schema-valid, same image.
+    const again = await emitAck<{ ok: boolean; status?: string; poster?: Record<string, unknown> }>(
+      player,
+      "demo:poster",
+      { demoId, playerToken: joinAck.playerToken },
+    );
+    expect(again.ok).toBe(true);
+    expect(again.status).toBe("alreadyReady");
+    expect(again.poster).toBeDefined(); // omitted ONLY when the stored state is invalid
+    const againParsed = demoPosterImageSchema.safeParse(again.poster);
+    expect(againParsed.success).toBe(true);
+    if (!againParsed.success) throw new Error("alreadyReady poster failed demoPosterImageSchema");
+    expect(againParsed.data.imageUrl).toBe(parsed.data.imageUrl);
+    expect(againParsed.data.playerNumber).toBe(1);
+  }, 15_000);
+
+  it("no stickers yet → {ok:false, code:'no_stickers'} with the friendly copy", async () => {
+    const demoId = srv.demoHub.createDemo();
+    const player = connectDemo();
+    const joinAck = await emitAck<{ ok: boolean; playerToken?: string }>(player, "demo:join", { demoId });
+    expect(joinAck.ok).toBe(true);
+
+    const ack = await emitAck<{ ok: boolean; error?: string; code?: string }>(
+      player,
+      "demo:poster",
+      { demoId, playerToken: joinAck.playerToken },
+    );
+    expect(ack.ok).toBe(false);
+    expect(ack.code).toBe("no_stickers");
+    expect(ack.error).toBe("Add a sticker first — the AI poster needs something to work with.");
+  });
+
+  it("F6: demo:poster from a foreign (unjoined) socket with a valid token → forbidden", async () => {
+    const demoId = srv.demoHub.createDemo();
+    const joiner = connectDemo();
+    const joinAck = await emitAck<{ ok: boolean; playerToken?: string }>(joiner, "demo:join", { demoId });
+    expect(joinAck.ok).toBe(true);
+
+    // A foreign socket replaying a leaked token must be rejected.
+    const impostor = connectDemo();
+    const ack = await emitAck<{ ok: boolean; error?: string; code?: string }>(impostor, "demo:poster", {
+      demoId,
+      playerToken: joinAck.playerToken,
+    });
+    expect(ack.ok).toBe(false);
+    expect(ack.code).toBe("forbidden");
+    expect(ack.error).toBe("Join the demo first.");
+    // No poster state was created for the token.
+    expect(srv.demoHub.get(demoId)!.posters.size).toBe(0);
+  });
+
+  it("rejoin: disconnect + fresh socket with the same token → join ack carries the ready poster", async () => {
+    const demoId = srv.demoHub.createDemo();
+    const first = connectDemo();
+    const joinAck = await emitAck<{ ok: boolean; playerToken?: string }>(first, "demo:join", { demoId });
+    expect(joinAck.ok).toBe(true);
+
+    const readyPromise = nextEvent<Record<string, unknown>>(first, "demo:sticker:ready");
+    const promptAck = await emitAck<{ ok: boolean; itemId?: string }>(
+      first,
+      "demo:prompt",
+      { demoId, playerToken: joinAck.playerToken, prompt: "a red balloon dog" },
+    );
+    expect(promptAck.ok).toBe(true);
+    await readyPromise;
+
+    const posterReadyPromise = nextEvent<{ imageUrl: string }>(first, "demo:poster:ready");
+    const posterAck = await emitAck<{ ok: boolean; status?: string }>(first, "demo:poster", {
+      demoId,
+      playerToken: joinAck.playerToken,
+    });
+    expect(posterAck).toEqual({ ok: true, status: "generating" });
+    const posterReady = await posterReadyPromise;
+    expect(posterReady.imageUrl).toMatch(/^\/static\/demo\/poster-1-/);
+
+    // Simulate a page refresh: the socket drops (grace window holds the slot),
+    // then a FRESH socket rejoins with the same playerToken — the join ack
+    // must carry the READY poster for rejoin recovery.
+    first.disconnect();
+    await new Promise((r) => setTimeout(r, 50));
+    const rejoiner = connectDemo();
+    const reAck = await emitAck<{ ok: boolean; poster?: Record<string, unknown> | null }>(rejoiner, "demo:join", {
+      demoId,
+      playerToken: joinAck.playerToken,
+    });
+    expect(reAck.ok).toBe(true);
+    const parsed = demoPosterImageSchema.safeParse(reAck.poster);
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) throw new Error("join ack poster failed demoPosterImageSchema");
+    expect(parsed.data.imageUrl).toBe(posterReady.imageUrl);
+    expect(parsed.data.playerNumber).toBe(1);
+  }, 15_000);
+
+  it("malformed demo:poster payload → bad_payload", async () => {
+    const demoId = srv.demoHub.createDemo();
+    const player = connectDemo();
+    const joinAck = await emitAck<{ ok: boolean; playerToken?: string }>(player, "demo:join", { demoId });
+    expect(joinAck.ok).toBe(true);
+
+    const ack = await emitAck<{ ok: boolean; error?: string; code?: string }>(
+      player,
+      "demo:poster",
+      { demoId, playerToken: joinAck.playerToken, extra: 1 },
+    );
+    expect(ack.ok).toBe(false);
+    expect(ack.code).toBe("bad_payload");
   });
 });

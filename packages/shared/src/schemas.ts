@@ -308,6 +308,26 @@ export const demoStickerSchema = z
   .strict();
 export type DemoSticker = z.infer<typeof demoStickerSchema>;
 
+/** Player requests the AI montage poster for their demo card (hub decides dedup/retry). */
+export const demoPosterSchema = z
+  .object({
+    demoId: z.string().min(1).max(64),
+    playerToken: z.string().min(1),
+  })
+  .strict();
+export type DemoPosterPayload = z.infer<typeof demoPosterSchema>;
+
+/** One READY AI poster on a demo card (demo:poster:ready body + demo:join ack `poster`). */
+export const demoPosterImageSchema = z
+  .object({
+    playerNumber: z.number().int().positive(),
+    imageUrl: z.string().min(1),
+    width: z.number().positive(),
+    height: z.number().positive(),
+  })
+  .strict();
+export type DemoPosterImage = z.infer<typeof demoPosterImageSchema>;
+
 export const promptSubmitSchema = z
   .object({
     text: z.string().min(1).max(200),

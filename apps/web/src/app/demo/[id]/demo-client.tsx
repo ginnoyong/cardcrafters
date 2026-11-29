@@ -21,23 +21,39 @@
  *      (playerNumber), swap the pending chip for the real sticker;
  *      `demo:sticker:failed` → drop the chip + a friendly try-again hint
  *      in the PromptBar error slot.
+ *   3b. AI poster (one per player card): tapping the card emits
+ *      `demo:poster` { demoId, playerToken } — ok(generating) flips the
+ *      card's back face to a generating placeholder; ok(alreadyReady)
+ *      restores the ready face from the ack's poster payload (falling back
+ *      to the last known imageUrl — the poster was ALREADY ready, no fresh
+ *      event is coming); failures (incl. the post-failure retry cooldown)
+ *      show the server's friendly ack.error verbatim in the PromptBar
+ *      error slot.
+ *      `demo:poster:ready` (ROOM-WIDE) → filter to THIS player, swap the
+ *      placeholder for the poster image (sticker face stays up until the
+ *      user taps); `demo:poster:failed` → a friendly retry hint in the
+ *      PromptBar error slot — tapping again re-requests (server-side retry).
  *   4. Exit → `demo:leave` (fire-and-forget), clear the stored token,
  *      disconnect, show a farewell screen.
  *   5. The same farewell renders on `demo:ended` (GM ended the demo),
  *      `unknown_demo` / connect_error (demos are in-memory — they do not
  *      survive a server restart), and a dedicated message for `demo_full`.
+ *   6. A silent reconnect (mobile network flap on the QR-to-phone path)
+ *      re-emits `demo:join` with the stored token and re-seeds ALL state
+ *      from the ack — no stranded "Generating poster…" zombie, no stuck
+ *      sticker chips.
  */
 
 import { useEffect, useRef, useState } from "react";
 
-import type { DemoSticker } from "@cardcrafters/shared";
+import type { DemoPosterImage, DemoSticker } from "@cardcrafters/shared";
 
 import PromptBar, {
   type DeliverFn,
   type PromptBarWiring,
   type SubmitFn,
 } from "@/components/player/PromptBar";
-import DemoCard from "./demo-card";
+import DemoCard, { type DemoPosterView } from "./demo-card";
 import { createDemoSocket, emitAck, onEvent } from "@/lib/socket";
 
 /** localStorage key for the demo player's rejoin token — deliberately
@@ -58,9 +74,33 @@ type DemoView =
   | { kind: "unknown" }
   | { kind: "error" };
 
+/** Ack shape of demo:join (shared by the initial join and the reconnect
+ *  rejoin — same emitAck pattern, same rejoin-recovery fields). */
+type DemoJoinAck = {
+  ok: boolean;
+  error?: string;
+  playerToken?: string;
+  playerNumber?: number;
+  greeting?: string;
+  capacity?: number;
+  stickers?: DemoSticker[];
+  poster?: DemoPosterImage | null;
+};
+
 /** Friendly copy for a sticker that died mid-generation (sticker:failed). */
 const STICKER_FAILED_MESSAGE =
   "The AI artist is unavailable right now — try again in a moment.";
+
+/** Friendly copy for a poster that died mid-generation (poster:failed) —
+ *  the card's back face offers the tap-to-retry affordance. */
+const POSTER_FAILED_MESSAGE =
+  "The AI poster couldn't be generated — tap the card to try again.";
+
+/** Defensive-only hint for an alreadyReady ack with NO usable imageUrl
+ *  anywhere (unreachable in practice since the server includes the poster
+ *  payload — F5) — nudge instead of leaving a zombie state. */
+const POSTER_ALREADY_READY_HINT =
+  "Your poster is on the card — tap the card again in a moment.";
 
 function readStoredPlayer(): StoredDemoPlayer | null {
   try {
@@ -88,6 +128,11 @@ export default function DemoClient({ id }: { id: string }) {
   const [view, setView] = useState<DemoView>({ kind: "joining" });
   /** ItemIds accepted by the server but still generating ("drawing…" chips). */
   const [pending, setPending] = useState<string[]>([]);
+  /** The player's AI-poster lifecycle (null = nothing requested yet). */
+  const [poster, setPoster] = useState<DemoPosterView | null>(null);
+  /** Last KNOWN ready poster imageUrl (join ack / poster:ready) — lets an
+   *  "alreadyReady" ack restore the ready face without a fresh event. */
+  const posterImageUrlRef = useRef<string | null>(null);
   const socketRef = useRef<ReturnType<typeof createDemoSocket> | null>(null);
   const leftRef = useRef(false);
   /** This player's token + number — set once the join ack resolves. */
@@ -126,6 +171,30 @@ export default function DemoClient({ id }: { id: string }) {
           deliverRef.current?.({ ok: false, error: STICKER_FAILED_MESSAGE });
         },
       ),
+      // My AI poster finished — ROOM-WIDE broadcast, keep only MY events
+      // (playerNumber). Dedupe: an already-ready poster with the SAME url
+      // (e.g. a rejoin that already seeded it from the join ack) is a no-op.
+      onEvent<{ playerNumber: number; imageUrl: string; width: number; height: number }>(
+        socket,
+        "demo:poster:ready",
+        (p) => {
+          if (p.playerNumber !== playerNumberRef.current) return;
+          posterImageUrlRef.current = p.imageUrl;
+          setPoster((cur) =>
+            cur?.status === "ready" && cur.imageUrl === p.imageUrl
+              ? cur
+              : { status: "ready", imageUrl: p.imageUrl },
+          );
+        },
+      ),
+      // My AI poster died mid-generation → mark failed (the card's back face
+      // offers the tap-to-retry affordance) + a friendly hint via the
+      // PromptBar's error slot.
+      onEvent<{ demoId: string; playerNumber: number }>(socket, "demo:poster:failed", (f) => {
+        if (f.playerNumber !== playerNumberRef.current) return;
+        setPoster({ status: "failed" });
+        deliverRef.current?.({ ok: false, error: POSTER_FAILED_MESSAGE });
+      }),
       // GM ended the demo (or the server restarted and the room vanished
       // behind our backs) → same farewell as leaving.
       onEvent<{ demoId: string }>(socket, "demo:ended", () => {
@@ -141,21 +210,66 @@ export default function DemoClient({ id }: { id: string }) {
       }),
     ];
 
+    // Reconnect recovery (F2): on the QR-to-phone path a mobile network flap
+    // silently re-establishes the socket — without re-joining, the client is
+    // stranded with a "Generating poster…" zombie and stuck sticker chips.
+    // socket.io re-fires "connect" after EVERY reconnection, so register the
+    // handler ONCE here (with proper cleanup — never per-reconnect) and
+    // re-join with the stored token, then re-seed ALL state from the ack.
+    const rejoin = async (): Promise<void> => {
+      if (leftRef.current) return;
+      const playerToken = playerTokenRef.current; // set only after a successful join
+      if (!playerToken) return; // initial join still in flight / never succeeded
+      try {
+        const ack = await emitAck<DemoJoinAck>(socket, "demo:join", { demoId: id, playerToken });
+        if (ack.ok && ack.playerToken && typeof ack.greeting === "string") {
+          playerTokenRef.current = ack.playerToken;
+          playerNumberRef.current = ack.playerNumber ?? null;
+          const stickers = Array.isArray(ack.stickers) ? ack.stickers : [];
+          // The ack's stickers supersede the pending chips: chips that became
+          // READY are now in `stickers`; the rest (still generating or lost)
+          // drop — the server keeps generating and sticker:ready still lands.
+          setPending([]);
+          if (ack.poster) {
+            posterImageUrlRef.current = ack.poster.imageUrl;
+            setPoster({ status: "ready", imageUrl: ack.poster.imageUrl });
+          } else {
+            // A null ack poster must NOT clobber a locally-known READY poster
+            // (mid-flap race) — only reset a generating/failed/none state.
+            setPoster((cur) => (cur?.status === "ready" && cur.imageUrl ? cur : { status: "none" }));
+          }
+          setView({
+            kind: "joined",
+            greeting: ack.greeting,
+            playerNumber: ack.playerNumber ?? 0,
+            stickers,
+          });
+        } else if (ack.error === "demo_full") {
+          setView({ kind: "full" });
+        } else {
+          // Rejoin after the demo ended / vanished → the same farewell as a
+          // failed initial join (demos are in-memory, they don't survive).
+          clearStoredPlayer();
+          setView({ kind: "unknown" });
+        }
+      } catch {
+        clearStoredPlayer();
+        setView({ kind: "unknown" });
+      }
+    };
+    const onConnect = (): void => {
+      void rejoin();
+    };
+    socket.on("connect", onConnect);
+    offs.push(() => socket.off("connect", onConnect));
+
     socket.connect();
 
     void (async () => {
       const stored = readStoredPlayer();
       const playerToken = stored && stored.demoId === id ? stored.playerToken : undefined;
       try {
-        const ack = await emitAck<{
-          ok: boolean;
-          error?: string;
-          playerToken?: string;
-          playerNumber?: number;
-          greeting?: string;
-          capacity?: number;
-          stickers?: DemoSticker[];
-        }>(socket, "demo:join", { demoId: id, ...(playerToken ? { playerToken } : {}) });
+        const ack = await emitAck<DemoJoinAck>(socket, "demo:join", { demoId: id, ...(playerToken ? { playerToken } : {}) });
         if (ack.ok && ack.playerToken && typeof ack.greeting === "string") {
           try {
             window.localStorage.setItem(
@@ -167,7 +281,14 @@ export default function DemoClient({ id }: { id: string }) {
           }
           playerTokenRef.current = ack.playerToken;
           playerNumberRef.current = ack.playerNumber ?? null;
-          // Rejoin recovery: the ack carries this player's READY stickers.
+          // Rejoin recovery: the ack carries this player's READY stickers
+          // and (since the poster step) their READY poster if any.
+          if (ack.poster) {
+            posterImageUrlRef.current = ack.poster.imageUrl;
+            setPoster({ status: "ready", imageUrl: ack.poster.imageUrl });
+          } else {
+            setPoster(null);
+          }
           setView({
             kind: "joined",
             greeting: ack.greeting,
@@ -230,6 +351,57 @@ export default function DemoClient({ id }: { id: string }) {
     );
   };
 
+  // Flip clicks on the demo card: the card toggles its own faces; THIS
+  // parent decides what a click MEANS for the poster lifecycle:
+  //   ready      → nothing (the card just toggles sticker ⇄ poster locally);
+  //   generating → nothing (the server dedups — no second job to request);
+  //   none/failed→ emit demo:poster — ok(generating) → placeholder face;
+  //                ok(alreadyReady) → the poster was ALREADY ready (no fresh
+  //                event is coming): restore the ready face from the ack's
+  //                poster payload (F5), falling back to the last known
+  //                imageUrl; with neither, leave the current state + a hint
+  //                (defensive only — the server includes the payload now).
+  //                fail → the server's friendly error verbatim in the
+  //                PromptBar error slot (incl. the retry cooldown, F1).
+  function handleFlip(): void {
+    if (poster?.status === "ready" || poster?.status === "generating") return;
+    const socket = socketRef.current;
+    const playerToken = playerTokenRef.current;
+    if (!socket || !playerToken) return;
+    void emitAck<{
+      ok: boolean;
+      status?: string;
+      error?: string;
+      code?: string;
+      poster?: DemoPosterImage;
+    }>(socket, "demo:poster", { demoId: id, playerToken }).then(
+      (ack) => {
+        if (ack.ok && ack.status === "alreadyReady") {
+          const url = ack.poster?.imageUrl ?? posterImageUrlRef.current;
+          if (url) {
+            posterImageUrlRef.current = url;
+            setPoster({ status: "ready", imageUrl: url });
+          } else {
+            deliverRef.current?.({ ok: false, error: POSTER_ALREADY_READY_HINT });
+          }
+        } else if (ack.ok) {
+          setPoster({ status: "generating" });
+        } else {
+          deliverRef.current?.({
+            ok: false,
+            error: ack.error ?? "Something went wrong — please try again.",
+          });
+        }
+      },
+      () => {
+        deliverRef.current?.({
+          ok: false,
+          error: "Something went wrong — please try again.",
+        });
+      },
+    );
+  }
+
   function exit(): void {
     const socket = socketRef.current;
     leftRef.current = true;
@@ -263,6 +435,8 @@ export default function DemoClient({ id }: { id: string }) {
           greeting={view.greeting}
           stickers={view.stickers}
           pending={pending.map((itemId) => ({ itemId }))}
+          poster={poster}
+          onFlip={handleFlip}
         />
         <p className="cc-hint" role="status">
           Add up to 5 AI stickers — 6 words max each, one every few seconds.

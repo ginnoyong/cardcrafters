@@ -58,6 +58,7 @@ import { DemoHub } from "./src/server/demo/demo-hub";
 import {
   broadcastDemoState,
   registerDemoHandlers,
+  relayDemoPosterEvent,
   relayDemoStickerEvent,
 } from "./src/server/demo/demo-server";
 import { DEFAULT_ITEMS_DIR } from "./src/server/flows/item-image";
@@ -407,6 +408,9 @@ export async function createServer(opts: CreateServerOptions = {}): Promise<Card
     },
     onStickerEvent: (demoId, event, payload) => {
       relayDemoStickerEvent(io, demoHub, demoId, event, payload);
+    },
+    onPosterEvent: (demoId, event, payload) => {
+      relayDemoPosterEvent(io, demoHub, demoId, event, payload);
     },
   });
   demoHubRef.demoHub = demoHub;

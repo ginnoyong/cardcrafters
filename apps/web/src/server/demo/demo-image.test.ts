@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AiTaskError } from "../ai/errors";
 import { drawMockSticker } from "../ai/mock-provider";
 import type { AiCallResult } from "../ai/provider";
-import { demoPlacementFor, generateDemoSticker, type DemoImageAi } from "./demo-image";
+import { demoPlacementFor, generateDemoPoster, generateDemoSticker, type DemoImageAi } from "./demo-image";
 import { baseFit, cardBoxNormalized } from "../../lib/canvas-geometry";
 
 /** Fresh temp storage dir per test (cleaned up in afterEach). */
@@ -130,6 +130,155 @@ describe("generateDemoSticker", () => {
     await expect(generateDemoSticker(noImage, "a cat", staticDir, "aabbccddaabbccdd")).rejects.toThrow(
       "provider returned no image data",
     );
+    await expect(readdir(path.join(staticDir, "demo"))).rejects.toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// generateDemoPoster — the repo-free mirror of runGenPass (montage_prompt →
+// montage_image → gradePoster(fallback raw) → normalizePosterToCardRatio →
+// file). The stub ai captures the montage_prompt inputs and fakes the binary
+// montage_image result (same shape as mock-provider's mockMontageImageResult:
+// the full AiCallResult with imageBase64, not a { data } payload).
+// ---------------------------------------------------------------------------
+
+interface PosterAiOptions {
+  /** montage_image outcome: "ok" (mock PNG), "garbage" (undecodable bytes). */
+  image?: "ok" | "garbage";
+}
+
+/** Stub AI for the poster chain: montage_prompt echoes a canned poster prompt,
+ *  montage_image returns the fake binary (mock-provider result shape). */
+function posterAi(
+  opts: PosterAiOptions = {},
+  hooks?: { calls: Array<{ task: string; input: Record<string, unknown> }> },
+): DemoImageAi {
+  return {
+    run: async (task, input) => {
+      hooks?.calls.push({ task, input });
+      if (task === "montage_prompt") {
+        return {
+          data: { prompt: `A joyful poster of ${(input.subjects as string[]).join(" and ")}` },
+          model: "stub/montage_prompt",
+          latencyMs: 0,
+        };
+      }
+      if (task === "montage_image") {
+        if (opts.image === "garbage") {
+          // Decodable-as-base64 but NOT an image — grading falls back to the
+          // raw bytes, then aspect normalization fails to decode → the whole
+          // job must throw (and write NOTHING).
+          return {
+            data: {},
+            model: "stub/montage_image",
+            latencyMs: 0,
+            imageBase64: Buffer.from("definitely not an image").toString("base64"),
+            imageMime: "image/png",
+          };
+        }
+        const { base64 } = drawMockSticker("poster body");
+        return { data: {}, model: "stub/montage_image", latencyMs: 0, imageBase64: base64, imageMime: "image/png" };
+      }
+      throw new Error(`unexpected AI task: ${task}`);
+    },
+  };
+}
+
+describe("generateDemoPoster", () => {
+  it("mirrors runGenPass: montage_prompt inputs carry greeting/subjects/textSizeHint + empty styleHint; file written; imageUrl + positive dims", async () => {
+    const staticDir = await newStaticDir();
+    const calls: Array<{ task: string; input: Record<string, unknown> }> = [];
+    const fileName = "poster-1-deadbeef.png";
+    const poster = await generateDemoPoster(
+      posterAi({}, { calls }),
+      { greeting: "Happy birthday, Linda!", subjects: ["a red balloon dog", "a shiny badge"] },
+      staticDir,
+      fileName,
+    );
+
+    // Two AI calls, in the pipeline order.
+    expect(calls.map((c) => c.task)).toEqual(["montage_prompt", "montage_image"]);
+    const promptInput = calls[0]!.input;
+    expect(promptInput.greeting).toBe("Happy birthday, Linda!");
+    expect(promptInput.subjects).toEqual(["a red balloon dog", "a shiny badge"]);
+    // The greeting length drives the rendered text size (textSizeHint).
+    expect(String(promptInput.textSizeHint)).toContain("Render the greeting text");
+    // No demo style pack → empty styleHint.
+    expect(promptInput.styleHint).toBe("");
+    expect(promptInput.theme).toBe("a joyful hand-made celebration");
+
+    // montage_image receives the poster prompt + the SAME greeting/subjects.
+    const imageInput = calls[1]!.input;
+    expect(String(imageInput.prompt)).toContain("A joyful poster of");
+    expect(imageInput.greeting).toBe("Happy birthday, Linda!");
+    expect(imageInput.subjects).toEqual(["a red balloon dog", "a shiny badge"]);
+
+    // File written under {staticDir}/demo and the URL matches it.
+    expect(poster.imageUrl).toBe(`/static/demo/${fileName}`);
+    expect(poster.width).toBeGreaterThan(0);
+    expect(poster.height).toBeGreaterThan(0);
+    const files = await readdir(path.join(staticDir, "demo"));
+    expect(files).toEqual([fileName]);
+    const written = await readFile(path.join(staticDir, "demo", fileName));
+    expect(written.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47])); // PNG magic
+  });
+
+  it("custom theme rides through to both AI calls", async () => {
+    const staticDir = await newStaticDir();
+    const calls: Array<{ task: string; input: Record<string, unknown> }> = [];
+    await generateDemoPoster(
+      posterAi({}, { calls }),
+      { greeting: "Hi!", subjects: ["a cat"], theme: "space birthday" },
+      staticDir,
+      "poster-2-cafe.png",
+    );
+    expect(calls[0]!.input.theme).toBe("space birthday");
+    expect(calls[1]!.input.theme).toBe("space birthday");
+  });
+
+  it("montage_prompt returning a bad shape → throws, no file written", async () => {
+    const staticDir = await newStaticDir();
+    const badPrompt: DemoImageAi = {
+      run: async (task) => {
+        if (task === "montage_prompt") return { data: { prompt: 42 }, model: "stub", latencyMs: 0 };
+        throw new Error("unexpected task");
+      },
+    };
+    await expect(
+      generateDemoPoster(badPrompt, { greeting: "Hi", subjects: ["a cat"] }, staticDir, "poster-x.png"),
+    ).rejects.toThrow();
+    await expect(readdir(path.join(staticDir, "demo"))).rejects.toThrow();
+  });
+
+  it("undecodable montage_image bytes → grading falls back to raw, normalization throws, NO file written", async () => {
+    // Per runGenPass behavior: gradePoster failure → the RAW bytes continue;
+    // the bytes here don't even decode, so normalizePosterToCardRatio throws
+    // BEFORE anything is written — the error propagates cleanly.
+    const staticDir = await newStaticDir();
+    await expect(
+      generateDemoPoster(
+        posterAi({ image: "garbage" }),
+        { greeting: "Hi", subjects: ["a cat"] },
+        staticDir,
+        "poster-garbage.png",
+      ),
+    ).rejects.toThrow();
+    await expect(readdir(path.join(staticDir, "demo"))).rejects.toThrow();
+  });
+
+  it("montage_image returning no image data → throws, no file written", async () => {
+    const staticDir = await newStaticDir();
+    const noImage: DemoImageAi = {
+      run: async (task) => {
+        if (task === "montage_prompt") {
+          return { data: { prompt: "a poster" }, model: "stub", latencyMs: 0 };
+        }
+        return { data: {}, model: "stub/montage_image", latencyMs: 0 };
+      },
+    };
+    await expect(
+      generateDemoPoster(noImage, { greeting: "Hi", subjects: ["a cat"] }, staticDir, "poster-empty.png"),
+    ).rejects.toThrow("provider returned no image data");
     await expect(readdir(path.join(staticDir, "demo"))).rejects.toThrow();
   });
 });
