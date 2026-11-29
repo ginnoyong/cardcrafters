@@ -23,6 +23,13 @@
  * PNGs under public/static/demo (generateSticker, fire-and-forget). Items
  * live on the room Map and die with it (endDemo / TTL prune); in-flight
  * generations re-check the room before reporting and drop silently.
+ *
+ * POSTER AUTO-REGEN: once a player's poster is READY, every NEW ready sticker
+ * on their card rearms a trailing debounce (DEMO_POSTER_REGEN_DELAY_MS); when
+ * it fires the montage prompt is rebuilt from ALL current ready subjects and
+ * the poster regenerates. During the regen the state is "updating" and the OLD
+ * poster stays visible (posterFor serves it); a failed regen restores
+ * "ready" (old poster), stamps the retry cooldown and emits poster:failed.
  */
 
 import { randomBytes } from "node:crypto";
@@ -33,6 +40,7 @@ import {
   countWords,
   DEMO_COOLDOWN_MS,
   DEMO_MAX_INFLIGHT,
+  DEMO_POSTER_REGEN_DELAY_MS,
   DEMO_POSTER_RETRY_COOLDOWN_MS,
   DEMO_TTL_MS,
   MAX_DEMO_PLAYERS,
@@ -94,10 +102,14 @@ export interface DemoRoom {
  *  player: requestPoster dedups while generating/ready and re-fires after a
  *  failure. imageUrl/width/height are set ONLY on the ready state. */
 export interface DemoPosterState {
-  status: "none" | "generating" | "ready" | "failed";
+  status: "none" | "generating" | "ready" | "updating" | "failed";
   imageUrl?: string;
   width?: number;
   height?: number;
+  /** Number of READY stickers the CURRENT poster was montage'd from — set
+   *  on every successful commit. The auto-regen trigger compares a freshly
+   *  landed sticker's ready count against this to detect "new" stickers. */
+  lastStickerCount?: number;
 }
 
 /** Result of DemoHub.submitPrompt. */
@@ -115,8 +127,10 @@ export type DemoStickerEventHandler = (
   payload: unknown,
 ) => void;
 
-/** Poster lifecycle events pushed out of the hub (wired to /demo sockets). */
-export type DemoPosterEvent = "demo:poster:ready" | "demo:poster:failed";
+/** Poster lifecycle events pushed out of the hub (wired to /demo sockets).
+ *  `demo:poster:updating` = a READY poster started regenerating after new
+ *  stickers landed — the old poster stays visible until the new one is ready. */
+export type DemoPosterEvent = "demo:poster:ready" | "demo:poster:updating" | "demo:poster:failed";
 export type DemoPosterEventHandler = (
   demoId: string,
   event: DemoPosterEvent,
@@ -175,12 +189,17 @@ export type DemoHubOptions = {
   /** Fired when a sticker finishes (ready) or fails — the server relays it
    *  to the /demo room. Called ONLY while the room still exists. */
   onStickerEvent?: DemoStickerEventHandler;
-  /** Fired when a player's AI poster finishes (ready) or fails — the server
-   *  relays it to the /demo room. Called ONLY while the room still exists. */
+  /** Fired when a player's AI poster finishes (ready), starts regenerating
+   *  after new stickers (updating), or fails — the server relays it to the
+   *  /demo room. Called ONLY while the room still exists. */
   onPosterEvent?: DemoPosterEventHandler;
   /** Static root the generated demo PNGs are written under (defaults to
    *  apps/web/public/static, served at /static/* by server.ts). */
   staticDir?: string;
+  /** Trailing-debounce delay (ms) before a READY poster auto-regenerates
+   *  after a new sticker lands (default DEMO_POSTER_REGEN_DELAY_MS;
+   *  injectable for tests). */
+  regenDelayMs?: number;
 };
 
 export class DemoHub {
@@ -196,6 +215,9 @@ export class DemoHub {
   private readonly onPosterEvent?: DemoPosterEventHandler;
   /** Static root demo PNGs are written under. */
   private readonly staticDir: string;
+  /** Trailing-debounce delay before a READY poster auto-regenerates after a
+   *  new sticker lands (default DEMO_POSTER_REGEN_DELAY_MS). */
+  private readonly regenDelayMs: number;
   /** Resolved static root — containment anchor for best-effort PNG cleanup
    *  (same traversal-guard style as server.ts's /static handler). */
   private readonly staticRoot: string;
@@ -211,6 +233,11 @@ export class DemoHub {
    *  alreadyReady branch handles that). Cleared per player on leave (F4) and
    *  on endDemo, alongside the submission cooldowns. */
   private readonly posterRetryAt = new Map<string, number>();
+  /** Pending poster AUTO-REGEN trailing-debounce timers per playerToken.
+   *  Armed when a NEW sticker lands on a card whose poster is READY; cleared
+   *  with the player's other per-token state (leave / endDemo) so a regen
+   *  never fires for a gone player/room. */
+  private readonly posterRegenTimers = new Map<string, NodeJS.Timeout>();
   /** Per-playerToken submission chains (F2): serializes submitPrompt so the
    *  limit checks + item creation are ATOMIC per player — a burst of
    *  concurrent demo:prompt messages cannot slip past cooldown / inflight /
@@ -223,9 +250,11 @@ export class DemoHub {
     this.ai = ai;
     if (typeof opts === "function") {
       this.graceMs = 60_000;
+      this.regenDelayMs = DEMO_POSTER_REGEN_DELAY_MS;
       this.onPlayersChanged = opts;
     } else {
       this.graceMs = opts.graceMs ?? 60_000;
+      this.regenDelayMs = opts.regenDelayMs ?? DEMO_POSTER_REGEN_DELAY_MS;
       this.onPlayersChanged = opts.onPlayersChanged;
       this.onStickerEvent = opts.onStickerEvent;
       this.onPosterEvent = opts.onPosterEvent;
@@ -316,6 +345,11 @@ export class DemoHub {
     room.posters.delete(playerToken);
     this.cooldowns.delete(playerToken);
     this.posterRetryAt.delete(playerToken);
+    const regenTimer = this.posterRegenTimers.get(playerToken);
+    if (regenTimer) {
+      clearTimeout(regenTimer);
+      this.posterRegenTimers.delete(playerToken);
+    }
   }
 
   /** Player socket dropped: hold their slot for the grace window, then free it. */
@@ -348,6 +382,11 @@ export class DemoHub {
     for (const token of room.players.keys()) {
       this.cooldowns.delete(token);
       this.posterRetryAt.delete(token); // F1: no retry anchor outlives the room
+      const regenTimer = this.posterRegenTimers.get(token);
+      if (regenTimer) {
+        clearTimeout(regenTimer);
+        this.posterRegenTimers.delete(token);
+      }
     }
     this.rooms.delete(id);
   }
@@ -503,6 +542,27 @@ export class DemoHub {
       live.height = sticker.height;
       live.placement = placement;
       this.onStickerEvent?.(demoId, "demo:sticker:ready", parsed.data);
+      // POSTER AUTO-REGEN (trailing debounce): if THIS player's poster is
+      // READY and the just-landed sticker makes their ready count exceed the
+      // count the current poster was built from, (re)arm the regen timer —
+      // rapid sticker bursts keep resetting it, so exactly ONE regeneration
+      // follows the last landing.
+      const readyCount = [...room.items.values()].filter(
+        (i) => i.playerNumber === live.playerNumber && i.status === "ready",
+      ).length;
+      for (const [token, p] of room.players) {
+        if (p.playerNumber !== live.playerNumber) continue;
+        const poster = room.posters.get(token);
+        if (poster?.status === "ready" && readyCount > (poster.lastStickerCount ?? 0)) {
+          const prev = this.posterRegenTimers.get(token);
+          if (prev) clearTimeout(prev);
+          this.posterRegenTimers.set(
+            token,
+            setTimeout(() => this.firePosterRegen(demoId, token), this.regenDelayMs),
+          );
+        }
+        break; // one token per playerNumber
+      }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       // eslint-disable-next-line no-console
@@ -541,12 +601,44 @@ export class DemoHub {
   // ---------------------------------------------------------------------------
 
   /**
+   * Poster auto-regen debounce fired: re-check everything (the room/player
+   * may be gone, the poster may have failed in the meantime, the retry
+   * cooldown may block), then flip the state to "updating" — the OLD poster
+   * stays visible (posterFor keeps serving it) — emit the updating event and
+   * re-fire the poster job, which rebuilds the montage prompt from ALL
+   * current ready subjects. At most one regen in flight: requestPoster treats
+   * "updating" like "generating" and a fresh debounce can only be armed from
+   * the "ready" state. Silent return when a posterRetryAt anchor blocks —
+   * no reschedule; the player can tap the card to retry manually.
+   */
+  private firePosterRegen(demoId: string, playerToken: string): void {
+    this.posterRegenTimers.delete(playerToken);
+    const room = this.rooms.get(demoId);
+    const player = room?.players.get(playerToken);
+    if (!room || !player) return; // room/player gone between arm and fire → silent drop
+    const poster = room.posters.get(playerToken);
+    if (!poster || poster.status !== "ready" || !poster.imageUrl) return; // no ready poster to refresh
+    const readyCount = [...room.items.values()].filter(
+      (i) => i.playerNumber === player.playerNumber && i.status === "ready",
+    ).length;
+    if (readyCount <= (poster.lastStickerCount ?? 0)) return; // nothing actually new
+    // F1: a blocked retry anchor (a previous regen just failed) suppresses the
+    // AUTO regen — no reschedule; the tap-to-retry path re-fires manually.
+    const until = this.posterRetryAt.get(playerToken);
+    if (until !== undefined && until > Date.now()) return;
+    poster.status = "updating"; // imageUrl kept — the old poster stays visible
+    this.onPosterEvent?.(demoId, "demo:poster:updating", { demoId, playerNumber: player.playerNumber });
+    this.runPosterJob(demoId, playerToken);
+  }
+
+  /**
    * Request the player's AI montage poster. Dedup/retry contract (all states
    * live on the room's posters map):
    *  - room/player unknown → { ok:false, code:"unknown_demo" };
    *  - no READY sticker on the player's card → { ok:false, code:"no_stickers" }
    *    (the poster needs something to montage);
-   *  - already generating → { ok:true, status:"generating" } — NO second job;
+   *  - already generating (or UPDATING — an auto-regen is in flight) →
+   *    { ok:true, status:"generating" } — NO second job;
    *  - already ready → { ok:true, status:"alreadyReady" } — no regeneration;
    *    the ack carries the schema-valid READY poster payload when available
    *    (F5) so the client can restore the ready face without a fresh event;
@@ -569,7 +661,9 @@ export class DemoHub {
     if (readyStickers.length < 1) return { ok: false, code: "no_stickers" };
 
     const existing = room.posters.get(playerToken);
-    if (existing?.status === "generating") return { ok: true, status: "generating" };
+    if (existing?.status === "generating" || existing?.status === "updating") {
+      return { ok: true, status: "generating" };
+    }
     if (existing?.status === "ready") {
       const poster = this.posterFor(demoId, playerToken);
       return poster ? { ok: true, status: "alreadyReady", poster } : { ok: true, status: "alreadyReady" };
@@ -627,7 +721,14 @@ export class DemoHub {
       const liveRoom = this.rooms.get(demoId);
       const livePlayer = liveRoom?.players.get(playerToken);
       const live = liveRoom?.posters.get(playerToken);
-      if (!liveRoom || !livePlayer || !live || live.status !== "generating") {
+      // "updating" (auto-regen) counts as in-flight too — the old poster's
+      // imageUrl is still stored while the regen runs.
+      if (
+        !liveRoom ||
+        !livePlayer ||
+        !live ||
+        (live.status !== "generating" && live.status !== "updating")
+      ) {
         this.deleteStickerFile(poster.imageUrl);
         return;
       }
@@ -649,14 +750,27 @@ export class DemoHub {
       const commitRoom = this.rooms.get(demoId);
       const commitPlayer = commitRoom?.players.get(playerToken);
       const commitState = commitRoom?.posters.get(playerToken);
-      if (!commitRoom || !commitPlayer || !commitState || commitState.status !== "generating") {
+      if (
+        !commitRoom ||
+        !commitPlayer ||
+        !commitState ||
+        (commitState.status !== "generating" && commitState.status !== "updating")
+      ) {
         this.deleteStickerFile(poster.imageUrl);
         return;
       }
+      // Auto-regen: the PREVIOUS poster PNG becomes an orphan once the new one
+      // commits — best-effort delete it AFTER the commit (the old image must
+      // stay servable until this point).
+      const previousImageUrl = commitState.imageUrl;
       commitState.status = "ready";
       commitState.imageUrl = poster.imageUrl;
       commitState.width = poster.width;
       commitState.height = poster.height;
+      commitState.lastStickerCount = subjects.length;
+      if (previousImageUrl && previousImageUrl !== poster.imageUrl) {
+        this.deleteStickerFile(previousImageUrl);
+      }
       this.onPosterEvent?.(demoId, "demo:poster:ready", parsed.data);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
@@ -667,10 +781,18 @@ export class DemoHub {
       this.deleteStickerFile(`/static/demo/${fileName}`);
       const liveRoom = this.rooms.get(demoId);
       const live = liveRoom?.posters.get(playerToken);
-      if (!liveRoom || !live || live.status !== "generating") return; // pruned/ended → silent drop
-      live.status = "failed";
-      // F1: stamp the retry cooldown ONLY here — the failure path. A first-ever
-      // request never sees an anchor; a READY poster is never re-blocked.
+      if (!liveRoom || !live || (live.status !== "generating" && live.status !== "updating")) {
+        return; // pruned/ended → silent drop
+      }
+      if (live.status === "updating" && live.imageUrl) {
+        // A FAILED REGEN: the OLD poster is still on disk and stored — restore
+        // "ready" so it stays visible (the client keeps rendering it).
+        live.status = "ready";
+      } else {
+        live.status = "failed";
+      }
+      // F1: stamp the retry cooldown ONLY here — the failure path (a failed
+      // regen gets the same breather before the next attempt).
       this.posterRetryAt.set(playerToken, Date.now() + DEMO_POSTER_RETRY_COOLDOWN_MS);
       this.onPosterEvent?.(demoId, "demo:poster:failed", { demoId, playerNumber });
     }
@@ -679,13 +801,16 @@ export class DemoHub {
   /**
    * Rejoin recovery: the player's READY poster as a demoPosterImageSchema-
    * shaped payload (for the demo:join ack). Unknown room/token / not ready →
-   * null. Defensive re-validation mirrors stickerListFor.
+   * null. An "updating" state (auto-regen in flight) still serves its stored
+   * OLD imageUrl so the poster face keeps rendering while the refresh runs.
+   * Defensive re-validation mirrors stickerListFor.
    */
   posterFor(demoId: string, playerToken: string): DemoPosterImage | null {
     const room = this.rooms.get(demoId);
     const player = room?.players.get(playerToken);
     const poster = room?.posters.get(playerToken);
-    if (!room || !player || !poster || poster.status !== "ready" || !poster.imageUrl) return null;
+    if (!room || !player || !poster || !poster.imageUrl) return null;
+    if (poster.status !== "ready" && poster.status !== "updating") return null;
     const parsed = demoPosterImageSchema.safeParse({
       playerNumber: player.playerNumber,
       imageUrl: poster.imageUrl,
@@ -702,9 +827,10 @@ export class DemoHub {
       if (item.status !== "ready" || !item.imageUrl) continue;
       this.deleteStickerFile(item.imageUrl);
     }
-    // The AI poster is a static PNG in the same dir — deleted on teardown too.
+    // The AI poster is a static PNG in the same dir — deleted on teardown
+    // whenever one exists (any status: a regen's old PNG must go too).
     for (const poster of room.posters.values()) {
-      if (poster.status !== "ready" || !poster.imageUrl) continue;
+      if (!poster.imageUrl) continue;
       this.deleteStickerFile(poster.imageUrl);
     }
   }

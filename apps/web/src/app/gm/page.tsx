@@ -761,10 +761,12 @@ function Console({ game }: { game: CreatedGame }) {
   // just before the preScoring hook runs) and cleared by `scoring:started`.
   const [polishing, setPolishing] = useState(false);
   const socketRef = useRef<ReturnType<typeof createGameSocket> | null>(null);
-  // REVEAL: "Add 30 seconds" busy flag — blocks double-clicks while the
+  // REVEAL: "Show results" busy flag — blocks double-clicks while the
   // gmAction ack is in flight (the phase change unmounts the button on
-  // success, but a second click before the ack could double-extend).
-  const [extendingReveal, setExtendingReveal] = useState(false);
+  // success, but a second click before the ack could double-advance).
+  const [revealingResults, setRevealingResults] = useState(false);
+  // BUILD/SCORING: "+1 min" timer-extension busy flag (same pattern).
+  const [extendingTimer, setExtendingTimer] = useState(false);
 
   /** Core ack emitter — returns the result without touching the banner. */
   const emitGm = useCallback(
@@ -1066,6 +1068,21 @@ function Console({ game }: { game: CreatedGame }) {
           <PhaseBadge phase={phase} round={round} />
           <TimerBadge label="Build" seconds={snapshot?.buildTimerSeconds ?? null} />
           <TimerBadge label="Scoring" seconds={snapshot?.scoringTimerSeconds ?? null} />
+          {(phase === PHASE.BUILD || phase === PHASE.SCORING) && snapshot?.phaseEndsAt != null ? (
+            <button
+              type="button"
+              className="cc-btn cc-btn-small"
+              data-testid="gm-extend-timer"
+              disabled={extendingTimer}
+              onClick={() => {
+                if (extendingTimer) return;
+                setExtendingTimer(true);
+                void gmAction("gm:extendTimer", {}).finally(() => setExtendingTimer(false));
+              }}
+            >
+              {extendingTimer ? "Working…" : "+1 min"}
+            </button>
+          ) : null}
           {snapshot?.theme ? <span className="cc-badge">Theme: {snapshot.theme}</span> : null}
         </div>
         <div className="cc-btn-row">
@@ -1284,30 +1301,30 @@ function Console({ game }: { game: CreatedGame }) {
           (avg desc → count desc → label). */}
 
       {/* REVEAL/RESULTS: the winner banner + People's Choice + the ranked
-          standings + the winning team's big card. At REVEAL a real button
-          below the banner keeps the reveal on the big screen for another 30 s
-          (reveal:extend); the banner itself is inert in both phases. No team
-          boxes above — the stage is the screen. */}
+          standings + the winning team's big card. At REVEAL a "Show results"
+          button below the banner advances to RESULTS manually (reveal:ack —
+          REVEAL is manual-only); the banner itself is inert in both phases.
+          No team boxes above — the stage is the screen. */}
       {resultsStage && snapshot?.winnerTeamId ? (
         <>
           <WinnerBanner label={winnerLabel || "…"} testId="gm-winner-banner" />
           {phase === PHASE.REVEAL ? (
-            <div className="cc-reveal-extend-wrap">
+            <div className="cc-reveal-ack-wrap">
               <button
                 type="button"
-                className="cc-btn"
-                data-testid="gm-reveal-extend"
-                disabled={extendingReveal}
+                className="cc-btn cc-btn-primary"
+                data-testid="gm-reveal-ack"
+                disabled={revealingResults}
                 onClick={() => {
-                  if (extendingReveal) return;
-                  setExtendingReveal(true);
-                  void gmAction("reveal:extend", {}).finally(() => setExtendingReveal(false));
+                  if (revealingResults) return;
+                  setRevealingResults(true);
+                  void gmAction("reveal:ack", {}).finally(() => setRevealingResults(false));
                 }}
               >
-                {extendingReveal ? "Working…" : "Add 30 seconds"}
+                {revealingResults ? "Working…" : "Show results"}
               </button>
               <p className="cc-hint">
-                Adds another 30 seconds to the reveal on the big screen.
+                Done admiring the reveal? Show the full results to everyone.
               </p>
             </div>
           ) : null}
@@ -1326,7 +1343,7 @@ function Console({ game }: { game: CreatedGame }) {
               hero width, with a light golden sparkle on the poster face;
               click/Enter/Space flips poster ⇄ sticker IN PLACE (no 3D modal
               — the lightbox is gone). In REVEAL this card sits below the
-              extend button so the two clicks never nest. */}
+              Show-results button so the two clicks never nest. */}
           {winnerTeam ? (
             <WinnerRevealCard
               team={winnerTeam}

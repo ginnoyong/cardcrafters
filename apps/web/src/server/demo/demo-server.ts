@@ -14,6 +14,7 @@
  *                         demo:sticker:failed { demoId, itemId, playerNumber },
  *                         demo:poster:ready { playerNumber, imageUrl, width,
  *                                             height },
+ *                         demo:poster:updating { demoId, playerNumber },
  *                         demo:poster:failed { demoId, playerNumber }
  */
 
@@ -152,8 +153,9 @@ export function relayDemoStickerEvent(
  * Relay one hub POSTER-lifecycle event to the /demo room. Same defensive
  * shape as relayDemoStickerEvent: the room must still exist, and the READY
  * payload must match the shared demo poster image schema (safeParse — a
- * mismatch is skipped, never emitted). Failed events pass through shapeless
- * ({ demoId, playerNumber }).
+ * mismatch is skipped, never emitted). Failed AND updating events pass
+ * through shapeless ({ demoId, playerNumber } — an updating regen keeps the
+ * old poster visible client-side, so no image payload is needed).
  */
 export function relayDemoPosterEvent(
   io: Server,

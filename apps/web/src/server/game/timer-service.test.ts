@@ -117,4 +117,39 @@ describe("hydrateTimers (boot reconciliation)", () => {
     // Untimed game untouched.
     expect(fired.some((f) => f.gameId === noTimer.id)).toBe(false);
   });
+
+  it("skips REVEAL games entirely (stale phaseEndsAt neither arms nor fires)", async () => {
+    const repo = new MemoryRepo();
+    const { timers, fired } = makeTimers();
+
+    const now = Date.now();
+    // Stale row left behind by a deploy that ran the old REVEAL auto-expiry:
+    // a REVEAL phase with an already-past phaseEndsAt must be ignored — no
+    // armed timer and no timer:expired fired mid-REVEAL at boot.
+    const staleReveal = await repo.createGame({ config: { ...{ buildTimerSeconds: 0, scoringTimerSeconds: 0 } } as never });
+    await repo.updateGame(staleReveal.id, { phase: PHASE.REVEAL, phaseEndsAt: now - 60_000 });
+
+    // A timed BUILD game alongside it still hydrates normally.
+    const building = await repo.createGame({ config: { ...{ buildTimerSeconds: 0, scoringTimerSeconds: 0 } } as never });
+    await repo.updateGame(building.id, { phase: PHASE.BUILD, phaseEndsAt: now + 4_000 });
+
+    const hubCalls: Array<{ gameId: string; event: unknown }> = [];
+    const hub = {
+      applyEvent: async (gameId: string, event: unknown) => {
+        hubCalls.push({ gameId, event });
+      },
+    };
+
+    await hydrateTimers(timers, hub, repo, now);
+
+    // No timer:expired for the stale REVEAL row.
+    expect(hubCalls).toEqual([]);
+    expect(timers.isArmed(staleReveal.id)).toBe(false);
+
+    // The BUILD game arms and expires as usual.
+    expect(timers.isArmed(building.id)).toBe(true);
+    expect(timers.armedFor(building.id)?.endsAt).toBe(now + 4_000);
+    vi.advanceTimersByTime(4_000);
+    expect(fired).toEqual([expect.objectContaining({ gameId: building.id, phase: PHASE.BUILD })]);
+  });
 });

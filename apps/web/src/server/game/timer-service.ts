@@ -15,7 +15,7 @@
  * intercept both).
  */
 
-import type { Phase } from "@cardcrafters/shared";
+import { PHASE, type Phase } from "@cardcrafters/shared";
 
 import type { GameRow, Repository } from "../repo/repository";
 import type { GameEvent } from "./types";
@@ -110,6 +110,10 @@ export async function hydrateTimers(
 ): Promise<void> {
   const games: GameRow[] = await repo.listGames();
   for (const game of games) {
+    // REVEAL is manual-only (no legal timers) — skip arming for it so stale
+    // DB rows from a deploy that ran the old auto-expiry never fire an
+    // illegal timer:expired mid-REVEAL at boot.
+    if (game.phase === PHASE.REVEAL) continue;
     if (game.phaseEndsAt === null) continue;
     if (game.phaseEndsAt > now) {
       timers.arm(game.id, game.phase, game.phaseEndsAt);

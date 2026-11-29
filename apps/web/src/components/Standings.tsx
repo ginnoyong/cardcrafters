@@ -14,11 +14,13 @@
  */
 
 import type { ClientStanding } from "@/lib/store";
+import { montageFaceStyle } from "@/components/CardBack";
 
 export function WinnerBanner({
   label,
   kicker = "The winner is…",
   trophy = true,
+  posterUrl,
   testId = "winner-banner",
 }: {
   /** Winning team's display name/label. */
@@ -27,10 +29,14 @@ export function WinnerBanner({
   kicker?: string;
   /** Whether the 🏆 trophy prefix is shown (true by default). */
   trophy?: boolean;
+  /** Winning team's poster image, rendered above the banner text
+   *  (RESULTS/REVEAL payoff). Null/undefined → the plain text-only banner. */
+  posterUrl?: string | null;
   testId?: string;
 }) {
   return (
     <section className="cc-card cc-winner-banner" role="status" aria-label="the winner" data-testid={testId}>
+      {posterUrl ? <BannerPoster posterUrl={posterUrl} /> : null}
       <p className="cc-winner-kicker">{kicker}</p>
       <p className="cc-winner-name">{trophy ? `🏆 ${label}` : label}</p>
     </section>
@@ -39,17 +45,42 @@ export function WinnerBanner({
 
 export function PeoplesChoiceBanner({
   label,
+  posterUrl,
   testId = "peoples-choice-banner",
 }: {
   /** People's Choice team's display name/label. */
   label: string;
+  /** The team's poster image, rendered above the banner text
+   *  (RESULTS payoff). Null/undefined → the plain text-only banner. */
+  posterUrl?: string | null;
   testId?: string;
 }) {
   return (
     <section className="cc-card cc-peoples-choice" role="status" aria-label="crowd favourite" data-testid={testId}>
+      {posterUrl ? <BannerPoster posterUrl={posterUrl} /> : null}
       <p className="cc-hint">Crowd favourite (the players&apos; top score):</p>
       <p className="cc-winner-name cc-peoples-name">👏 {label}</p>
     </section>
+  );
+}
+
+/**
+ * BannerPoster — the team's montage poster rendered above a banner's text,
+ * in the SAME `.cc-montage` box every other poster face uses (shared
+ * montageFaceStyle inline geometry). Decorative only (the banner text
+ * carries the meaning — the role="status" aria-labels stay on the section).
+ */
+function BannerPoster({ posterUrl }: { posterUrl: string }) {
+  return (
+    <div className="cc-montage cc-banner-poster" style={montageFaceStyle(3, 4)}>
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
+        src={posterUrl}
+        alt=""
+        className="cc-montage-img"
+        style={{ borderRadius: "var(--radius) var(--radius) 0 0" }}
+      />
+    </div>
   );
 }
 

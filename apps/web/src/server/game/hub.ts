@@ -563,8 +563,9 @@ export class GameHub {
   }
 
   /**
-   * Build the PUBLIC standings for a round: one entry per scored team with
-   * its anonymous cardId, sorted avg desc → count desc → label asc. The
+   * Build the PUBLIC standings for a round: one entry per EVERY team (a
+   * zero-vote team gets avg 0 / count 0 and sinks to the bottom of the sort)
+   * with its anonymous cardId, sorted avg desc → count desc → label asc. The
    * teamId is included (used by the GM console + results highlighting); any
    * player-facing payload derived from these entries must keep ONLY the
    * anonymous cardId.
@@ -580,15 +581,17 @@ export class GameHub {
     const byTeam = new Map(aggregates.map((a) => [a.targetTeamId, a]));
     const standings: Array<{ teamId: string; label: string; cardId: string; avg: number; count: number }> = [];
     for (const team of teams) {
+      // EVERY team gets a row: a team with no scores (nobody rated its card)
+      // still belongs in the results table — it sinks to the bottom of the
+      // avg-desc sort with a "0 avg · 0 votes" row instead of vanishing.
       const agg = byTeam.get(team.id);
-      if (!agg || agg.count === 0) continue;
       const card = order?.round === round ? order.cards.find((c) => c.teamId === team.id) : undefined;
       standings.push({
         teamId: team.id,
         label: team.label,
         cardId: card?.cardId ?? team.id, // no order row → fall back to the (GM-only) team id
-        avg: round2(agg.avg),
-        count: agg.count,
+        avg: agg && agg.count > 0 ? round2(agg.avg) : 0,
+        count: agg?.count ?? 0,
       });
     }
     return sortStandings(standings);

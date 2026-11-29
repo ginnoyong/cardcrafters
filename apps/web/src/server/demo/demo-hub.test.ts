@@ -11,7 +11,12 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { DEMO_POSTER_RETRY_COOLDOWN_MS, DEMO_TTL_MS, MAX_DEMO_PLAYERS } from "@cardcrafters/shared";
+import {
+  DEMO_POSTER_REGEN_DELAY_MS,
+  DEMO_POSTER_RETRY_COOLDOWN_MS,
+  DEMO_TTL_MS,
+  MAX_DEMO_PLAYERS,
+} from "@cardcrafters/shared";
 
 import { drawMockSticker } from "../ai/mock-provider";
 import {
@@ -748,21 +753,38 @@ describe("DemoHub stickers", () => {
 
 interface RecordedPosterEvent {
   demoId: string;
-  event: "demo:poster:ready" | "demo:poster:failed";
+  event: "demo:poster:ready" | "demo:poster:updating" | "demo:poster:failed";
   payload: unknown;
+}
+
+/** Counters/recordings shared between the test and the stub AI. */
+interface PosterCounters {
+  montageImageCalls: number;
+  /** The subjects list of EVERY montage_prompt call, in call order — lets the
+   *  auto-regen tests assert the prompt was REBUILT from all ready stickers. */
+  montageSubjects?: string[][];
 }
 
 interface PosterAiOptions {
   /** Fail the first N montage_image calls (then succeed). */
   failFirstMontageImages?: number;
+  /** Fail every montage_image call numbered ≥ this (1-indexed) — lets a test
+   *  fail ONLY the auto-regen call while the first generation succeeds. */
+  failMontageImagesFrom?: number;
   /** Gate every montage_image call until the promise resolves. */
   gate?: Promise<void>;
+  /** Gate montage_image calls numbered ≥ `from` on `gate` (earlier calls pass
+   *  through) — parks an auto-regen mid-flight without parking the first gen. */
+  gateMontageFrom?: { from: number; gate: Promise<void> };
+  /** Gate every item_image call on this promise — parks sticker generation so
+   *  two stickers can be released to "land" inside the regen debounce window. */
+  itemImageGate?: Promise<void>;
   /** montage_image returns undecodable bytes + negative reported dims (F3). */
   corruptMontageImage?: boolean;
 }
 
 /** Stub AI covering the sticker tasks AND the poster tasks, with counters. */
-function posterAi(opts: PosterAiOptions, counters: { montageImageCalls: number }): DemoAi {
+function posterAi(opts: PosterAiOptions, counters: PosterCounters): DemoAi {
   let failures = opts.failFirstMontageImages ?? 0;
   return {
     run: async (task: string, input: Record<string, unknown>) => {
@@ -773,6 +795,7 @@ function posterAi(opts: PosterAiOptions, counters: { montageImageCalls: number }
         return { data: { safe: true, category: "none", reason: "" }, model: "stub/moderation", latencyMs: 0 };
       }
       if (task === "item_image") {
+        if (opts.itemImageGate) await opts.itemImageGate;
         const { base64 } = drawMockSticker(String(input.prompt ?? "sticker"));
         return {
           data: {},
@@ -786,6 +809,7 @@ function posterAi(opts: PosterAiOptions, counters: { montageImageCalls: number }
       }
       if (task === "montage_prompt") {
         const subjects = Array.isArray(input.subjects) ? input.subjects.map(String) : [];
+        counters.montageSubjects?.push(subjects);
         return {
           data: { prompt: `A joyful poster featuring ${subjects.join(", ")}` },
           model: "stub/montage_prompt",
@@ -795,6 +819,12 @@ function posterAi(opts: PosterAiOptions, counters: { montageImageCalls: number }
       if (task === "montage_image") {
         counters.montageImageCalls++;
         if (opts.gate) await opts.gate;
+        if (opts.gateMontageFrom && counters.montageImageCalls >= opts.gateMontageFrom.from) {
+          await opts.gateMontageFrom.gate;
+        }
+        if (opts.failMontageImagesFrom && counters.montageImageCalls >= opts.failMontageImagesFrom) {
+          throw new Error("poster chain down");
+        }
         if (failures > 0) {
           failures--;
           throw new Error("poster chain down");
@@ -833,18 +863,19 @@ interface PosterSetup {
   hub: DemoHub;
   posterEvents: RecordedPosterEvent[];
   staticDir: string;
-  counters: { montageImageCalls: number };
+  counters: PosterCounters;
   cleanup: () => Promise<void>;
 }
 
-async function posterHub(ai: DemoAi, graceMs = 30): Promise<PosterSetup> {
+async function posterHub(ai: DemoAi, graceMs = 30, regenDelayMs = DEMO_POSTER_REGEN_DELAY_MS): Promise<PosterSetup> {
   const staticDir = await mkdtemp(path.join(tmpdir(), "cc-demo-poster-"));
   stickerTempDirs.push(staticDir);
   const posterEvents: RecordedPosterEvent[] = [];
-  const counters = { montageImageCalls: 0 };
+  const counters: PosterCounters = { montageImageCalls: 0 };
   const hub = new DemoHub(ai, {
     graceMs,
     staticDir,
+    regenDelayMs,
     onPosterEvent: (demoId, event, payload) => posterEvents.push({ demoId, event, payload }),
   });
   return { hub, posterEvents, staticDir, counters, cleanup: () => rm(staticDir, { recursive: true, force: true }) };
@@ -866,6 +897,10 @@ function seedReadySticker(hub: DemoHub, id: string, token: string, playerNumber:
     imageUrl: `/static/demo/seed-${randomHex()}.png`,
     width: 256,
     height: 256,
+    // Schema-valid placement: stickerListFor/ready-count re-validate against
+    // demoStickerSchema, so a seeded sticker without one would be invisible
+    // to those paths (breaking the auto-regen subject counts).
+    placement: { x: 195, y: 340, scale: 1, rotation: -4 },
   });
 }
 
@@ -1249,6 +1284,242 @@ describe("DemoHub posters", () => {
       expect(payload.imageUrl.endsWith(".png")).toBe(true);
       expect(payload.width).toBeGreaterThan(0);
       expect(payload.height).toBeGreaterThan(0);
+    } finally {
+      await s.cleanup();
+    }
+  }, 10_000);
+
+  // ---------------------------------------------------------------------------
+  // Poster auto-regen (trailing debounce) — a sticker landing after a READY
+  // poster rebuilds the montage prompt and regenerates the poster.
+  // ---------------------------------------------------------------------------
+
+  /** Land one sticker through the REAL flow (submit + fire-and-forget job). */
+  async function landSticker(s: PosterSetup, id: string, token: string, text: string, now: number): Promise<void> {
+    const res = await submitOk(s.hub, id, token, text, now);
+    s.hub.generateSticker(id, res.itemId);
+  }
+
+  it("auto-regen: a sticker landing after a READY poster re-montages ALL subjects after the debounce", async () => {
+    const counters: PosterCounters = { montageImageCalls: 0, montageSubjects: [] };
+    const s = await posterHub(posterAi({}, counters), 30, 5);
+    try {
+      const id = s.hub.createDemo();
+      const p = await joinOk(s.hub, id);
+      seedReadySticker(s.hub, id, p.playerToken, p.playerNumber, "a red dog");
+      expect(await s.hub.requestPoster(id, p.playerToken)).toEqual({ ok: true, status: "generating" });
+      await vi.waitFor(() => expect(posterStatus(s.hub, id, p.playerToken)).toBe("ready"), {
+        timeout: 5000,
+        interval: 20,
+      });
+      expect(counters.montageImageCalls).toBe(1);
+      const oldUrl = s.hub.posterFor(id, p.playerToken)!.imageUrl;
+
+      // A NEW sticker lands through the real flow → the debounce arms.
+      await landSticker(s, id, p.playerToken, "a blue cat", 7000);
+      await waitReady(s.hub, id, p.playerToken, 2);
+      // Wait for the regen's COMMIT — the SECOND poster:ready event (the
+      // montage counter increments when the montage_image call STARTS, and
+      // status may still be the INITIAL poster's "ready" until the debounce
+      // fires, so neither of those alone proves the regen settled).
+      await vi.waitFor(
+        () => expect(s.posterEvents.filter((e) => e.event === "demo:poster:ready")).toHaveLength(2),
+        { timeout: 5000, interval: 20 },
+      );
+      expect(counters.montageImageCalls).toBe(2);
+      // The montage prompt was REBUILT from ALL current ready subjects —
+      // INCLUDING the new sticker's prompt.
+      expect(counters.montageSubjects).toHaveLength(2);
+      expect(counters.montageSubjects![1]).toEqual(["a red dog", "a blue cat"]);
+      // The regen was announced (updating) and committed a FRESH poster.
+      expect(s.posterEvents.some((e) => e.event === "demo:poster:updating")).toBe(true);
+      expect(posterStatus(s.hub, id, p.playerToken)).toBe("ready");
+      const newUrl = s.hub.posterFor(id, p.playerToken)!.imageUrl;
+      expect(newUrl).not.toBe(oldUrl);
+      expect(newUrl.startsWith("/static/demo/poster-1-")).toBe(true);
+      // The previous poster PNG was best-effort deleted after the commit.
+      await vi.waitFor(async () => {
+        const files = await listDemoFiles(s.staticDir);
+        expect(files).not.toContain(oldUrl.replace("/static/demo/", ""));
+      }, { timeout: 5000, interval: 20 });
+
+      // lastStickerCount tracked the regen (2) → a THIRD sticker lands and
+      // triggers one more regen (with all 3 subjects) — count-tracking works.
+      await landSticker(s, id, p.playerToken, "a green frog", 13000);
+      await waitReady(s.hub, id, p.playerToken, 3);
+      await vi.waitFor(() => expect(counters.montageImageCalls).toBe(3), { timeout: 5000, interval: 20 });
+      expect(counters.montageSubjects![2]).toEqual(["a red dog", "a blue cat", "a green frog"]);
+    } finally {
+      await s.cleanup();
+    }
+  }, 10_000);
+
+  it("auto-regen debounce: two stickers landing inside the window → exactly ONE regeneration", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const counters: PosterCounters = { montageImageCalls: 0, montageSubjects: [] };
+    // Delay comfortably longer than the two (gated, then released) sticker
+    // jobs' completion gap — both land inside ONE debounce window.
+    const s = await posterHub(posterAi({ itemImageGate: gate }, counters), 30, 300);
+    try {
+      const id = s.hub.createDemo();
+      const p = await joinOk(s.hub, id);
+      seedReadySticker(s.hub, id, p.playerToken, p.playerNumber, "a red dog");
+      expect(await s.hub.requestPoster(id, p.playerToken)).toEqual({ ok: true, status: "generating" });
+      await vi.waitFor(() => expect(posterStatus(s.hub, id, p.playerToken)).toBe("ready"), {
+        timeout: 5000,
+        interval: 20,
+      });
+      expect(counters.montageImageCalls).toBe(1);
+
+      // Two stickers accepted then generated CONCURRENTLY, both parked in the
+      // item_image gate; releasing it lets them land back-to-back.
+      await submitOk(s.hub, id, p.playerToken, "a blue cat", 7000);
+      await submitOk(s.hub, id, p.playerToken, "a green frog", 12000);
+      const a = s.hub.get(id)!.items;
+      const [idA, idB] = [...a.values()].filter((i) => i.status === "generating").map((i) => i.itemId);
+      s.hub.generateSticker(id, idA!);
+      s.hub.generateSticker(id, idB!);
+      await new Promise((r) => setTimeout(r, 20)); // both parked
+      release();
+      await waitReady(s.hub, id, p.playerToken, 3);
+      // ONE regen (the debounce reset on the second landing), covering both.
+      // Wait for its COMMIT — the SECOND poster:ready event (the montage
+      // counter increments when the montage_image call STARTS, and status may
+      // still be the INITIAL poster's "ready" until the debounce fires).
+      await vi.waitFor(
+        () => expect(s.posterEvents.filter((e) => e.event === "demo:poster:ready")).toHaveLength(2),
+        { timeout: 5000, interval: 20 },
+      );
+      expect(counters.montageImageCalls).toBe(2);
+      // The regen re-montages ALL ready subjects — the seeded "a red dog"
+      // counts too (same as the sibling auto-regen test).
+      expect(counters.montageSubjects![1]).toHaveLength(3);
+      expect(counters.montageSubjects![1]).toContain("a blue cat");
+      expect(counters.montageSubjects![1]).toContain("a green frog");
+      expect(s.posterEvents.filter((e) => e.event === "demo:poster:updating")).toHaveLength(1);
+      expect(s.posterEvents.filter((e) => e.event === "demo:poster:ready")).toHaveLength(2);
+    } finally {
+      release();
+      await s.cleanup();
+    }
+  }, 10_000);
+
+  it("auto-regen failure: the OLD poster stays ready and visible, poster:failed fires, retry cooldown stamps", async () => {
+    const counters: PosterCounters = { montageImageCalls: 0, montageSubjects: [] };
+    const s = await posterHub(posterAi({ failMontageImagesFrom: 2 }, counters), 30, 5);
+    try {
+      const id = s.hub.createDemo();
+      const p = await joinOk(s.hub, id);
+      seedReadySticker(s.hub, id, p.playerToken, p.playerNumber, "a red dog");
+      expect(await s.hub.requestPoster(id, p.playerToken)).toEqual({ ok: true, status: "generating" });
+      await vi.waitFor(() => expect(posterStatus(s.hub, id, p.playerToken)).toBe("ready"), {
+        timeout: 5000,
+        interval: 20,
+      });
+      const oldUrl = s.hub.posterFor(id, p.playerToken)!.imageUrl;
+
+      await landSticker(s, id, p.playerToken, "a blue cat", 7000);
+      await waitReady(s.hub, id, p.playerToken, 2);
+      await vi.waitFor(() => expect(s.posterEvents.some((e) => e.event === "demo:poster:failed")).toBe(true), {
+        timeout: 5000,
+        interval: 20,
+      });
+      // The OLD poster is still served and the raw state is "ready" again —
+      // NOT "failed" (the regen path restores, first-ever failures don't).
+      expect(s.hub.posterFor(id, p.playerToken)).toMatchObject({ imageUrl: oldUrl });
+      expect(posterStatus(s.hub, id, p.playerToken)).toBe("ready");
+      // F1: the failed regen stamps the retry cooldown like any failure.
+      expect(posterRetryAtOf(s.hub).get(p.playerToken)).toBeDefined();
+      // The failed regen's just-written PNG was cleaned up — only ONE poster
+      // file remains on disk (the old one).
+      const files = await listDemoFiles(s.staticDir);
+      expect(files.filter((f) => f.startsWith("poster-1-") && f.endsWith(".png"))).toEqual([
+        oldUrl.replace("/static/demo/", ""),
+      ]);
+    } finally {
+      await s.cleanup();
+    }
+  }, 10_000);
+
+  it("requestPoster while an auto-regen is in flight → {ok:true, status:'generating'}, no extra montage call", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const counters: PosterCounters = { montageImageCalls: 0, montageSubjects: [] };
+    const s = await posterHub(posterAi({ gateMontageFrom: { from: 2, gate } }, counters), 30, 5);
+    try {
+      const id = s.hub.createDemo();
+      const p = await joinOk(s.hub, id);
+      seedReadySticker(s.hub, id, p.playerToken, p.playerNumber, "a red dog");
+      expect(await s.hub.requestPoster(id, p.playerToken)).toEqual({ ok: true, status: "generating" });
+      await vi.waitFor(() => expect(posterStatus(s.hub, id, p.playerToken)).toBe("ready"), {
+        timeout: 5000,
+        interval: 20,
+      });
+      // The regen fires and parks INSIDE montage_image → status stays
+      // "updating" (max one regen in flight).
+      await landSticker(s, id, p.playerToken, "a blue cat", 7000);
+      await waitReady(s.hub, id, p.playerToken, 2);
+      await vi.waitFor(() => expect(posterStatus(s.hub, id, p.playerToken)).toBe("updating"), {
+        timeout: 5000,
+        interval: 20,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(counters.montageImageCalls).toBe(2);
+      // A manual request during the regen dedups like "generating".
+      expect(await s.hub.requestPoster(id, p.playerToken)).toEqual({ ok: true, status: "generating" });
+      expect(counters.montageImageCalls).toBe(2); // no extra job fired
+      release();
+      await vi.waitFor(() => expect(posterStatus(s.hub, id, p.playerToken)).toBe("ready"), {
+        timeout: 5000,
+        interval: 20,
+      });
+      expect(counters.montageImageCalls).toBe(2);
+    } finally {
+      release();
+      await s.cleanup();
+    }
+  }, 10_000);
+
+  it("endDemo and leavePlayer clear the pending auto-regen timer (no updating event, no montage call)", async () => {
+    // A debounce long enough that cancellation is deterministic (the timer
+    // must NOT fire within the assertion window below).
+    const counters: PosterCounters = { montageImageCalls: 0, montageSubjects: [] };
+    const s = await posterHub(posterAi({}, counters), 30, 300);
+    try {
+      // -- leavePlayer clears the armed regen timer ----------------------------
+      const id = s.hub.createDemo();
+      const p = await joinOk(s.hub, id);
+      seedReadySticker(s.hub, id, p.playerToken, p.playerNumber, "a red dog");
+      expect(await s.hub.requestPoster(id, p.playerToken)).toEqual({ ok: true, status: "generating" });
+      await vi.waitFor(() => expect(posterStatus(s.hub, id, p.playerToken)).toBe("ready"), {
+        timeout: 5000,
+        interval: 20,
+      });
+      await landSticker(s, id, p.playerToken, "a blue cat", 7000);
+      await waitReady(s.hub, id, p.playerToken, 2); // timer armed for 300 ms
+      s.hub.leavePlayer(id, p.playerToken);
+      // -- endDemo clears the armed regen timer --------------------------------
+      const id2 = s.hub.createDemo();
+      const p2 = await joinOk(s.hub, id2);
+      seedReadySticker(s.hub, id2, p2.playerToken, p2.playerNumber, "a red dog");
+      expect(await s.hub.requestPoster(id2, p2.playerToken)).toEqual({ ok: true, status: "generating" });
+      await vi.waitFor(() => expect(posterStatus(s.hub, id2, p2.playerToken)).toBe("ready"), {
+        timeout: 5000,
+        interval: 20,
+      });
+      await landSticker(s, id2, p2.playerToken, "a blue cat", 7000);
+      await waitReady(s.hub, id2, p2.playerToken, 2); // timer armed for 300 ms
+      s.hub.endDemo(id2);
+
+      // Longer than the debounce: neither room fired an auto-regen.
+      await new Promise((r) => setTimeout(r, 500));
+      expect(counters.montageImageCalls).toBe(2); // only the two initial posters
+      expect(s.posterEvents.some((e) => e.event === "demo:poster:updating")).toBe(false);
     } finally {
       await s.cleanup();
     }

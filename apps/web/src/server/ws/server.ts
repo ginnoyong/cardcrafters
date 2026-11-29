@@ -24,6 +24,7 @@ import {
   gmKickSchema,
   gmRegenGreetingSchema,
   gmSetThemeSchema,
+  gmExtendTimerSchema,
   gmStopBuildSchema,
   gmStopScoringSchema,
   gmUpdateGreetingSchema,
@@ -1281,8 +1282,8 @@ export function registerSocketHandlers(
     });
 
     // ---------------------------------------------------------------------
-    // reveal:ack — GM OR presenter acknowledges the reveal → RESULTS (also
-    // clears the hub's 30s REVEAL auto-expiry timer).
+    // reveal:ack — GM OR presenter acknowledges the reveal → RESULTS (the
+    // only way out of REVEAL; it clears any armed timer).
     // ---------------------------------------------------------------------
     socket.on("reveal:ack", async (raw: unknown, ack?: unknown) => {
       const identity = data.identity;
@@ -1308,31 +1309,31 @@ export function registerSocketHandlers(
     });
 
     // ---------------------------------------------------------------------
-    // reveal:extend — GM OR presenter keeps the reveal on screen for another
-    // 30 s (resets the hub's REVEAL auto-expiry timer + re-broadcasts the
-    // phase with a fresh phaseEndsAt so every client's countdown resyncs).
-    // Empty payload (same shape as reveal:ack — no options).
+    // gm:extendTimer — GM pushes the running BUILD/SCORING deadline out by
+    // 30 s (re-broadcasts the phase with the new phaseEndsAt so every
+    // client's countdown resyncs). Empty payload (gm-style parity with
+    // gm:stopBuild / gm:stopScoring).
     // ---------------------------------------------------------------------
-    socket.on("reveal:extend", async (raw: unknown, ack?: unknown) => {
+    socket.on("gm:extendTimer", async (raw: unknown, ack?: unknown) => {
       const identity = data.identity;
-      if (!identity || identity.role === "player") {
-        ackFail(ack, "forbidden", "GM or presenter only");
+      if (!identity || identity.role !== "gm") {
+        ackFail(ack, "forbidden", "GM only");
         return;
       }
-      const parsed = revealAckSchema.safeParse(raw ?? {});
+      const parsed = gmExtendTimerSchema.safeParse(raw ?? {});
       if (!parsed.success) {
-        ackFail(ack, "invalid_payload", "invalid reveal extend payload");
+        ackFail(ack, "invalid_payload", "invalid extendTimer payload");
         return;
       }
       try {
         const result = await hub.applyEvent(identity.gameId, {
-          type: "reveal:extend",
+          type: "gm:extendTimer",
           now: Date.now(),
         });
         if (result.ok) ackOk(ack, { phase: result.state.phase, phaseEndsAt: result.state.phaseEndsAt ?? null });
         else ackFailReason(ack, "rejected", result.reason, result.reason);
       } catch (err) {
-        ackFail(ack, "reveal_extend_failed", err instanceof Error ? err.message : "reveal extend failed");
+        ackFail(ack, "extend_timer_failed", err instanceof Error ? err.message : "extendTimer failed");
       }
     });
 

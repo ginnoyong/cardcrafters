@@ -187,12 +187,23 @@ export default function DemoClient({ id }: { id: string }) {
           );
         },
       ),
-      // My AI poster died mid-generation → mark failed (the card's back face
-      // offers the tap-to-retry affordance) + a friendly hint via the
-      // PromptBar's error slot.
+      // My AI poster started regenerating (new stickers landed) → keep the
+      // OLD poster visible (posterImageUrlRef) while the refresh runs.
+      onEvent<{ demoId: string; playerNumber: number }>(socket, "demo:poster:updating", (f) => {
+        if (f.playerNumber !== playerNumberRef.current) return;
+        const url = posterImageUrlRef.current;
+        if (url) setPoster({ status: "updating", imageUrl: url });
+      }),
+      // My AI poster died mid-generation → if a poster image is known (first
+      // generation or a failed REGEN over an existing poster), the OLD poster
+      // stays on the card ("ready") and only the failure hint surfaces;
+      // otherwise mark failed (the card's back face offers the tap-to-retry
+      // affordance). Either way a friendly hint lands in the PromptBar's
+      // error slot.
       onEvent<{ demoId: string; playerNumber: number }>(socket, "demo:poster:failed", (f) => {
         if (f.playerNumber !== playerNumberRef.current) return;
-        setPoster({ status: "failed" });
+        const url = posterImageUrlRef.current;
+        setPoster(url ? { status: "ready", imageUrl: url } : { status: "failed" });
         deliverRef.current?.({ ok: false, error: POSTER_FAILED_MESSAGE });
       }),
       // GM ended the demo (or the server restarted and the room vanished
@@ -355,6 +366,8 @@ export default function DemoClient({ id }: { id: string }) {
   // parent decides what a click MEANS for the poster lifecycle:
   //   ready      → nothing (the card just toggles sticker ⇄ poster locally);
   //   generating → nothing (the server dedups — no second job to request);
+  //   updating   → nothing (an auto-regen is already in flight — the old
+  //                poster stays visible until the fresh one lands);
   //   none/failed→ emit demo:poster — ok(generating) → placeholder face;
   //                ok(alreadyReady) → the poster was ALREADY ready (no fresh
   //                event is coming): restore the ready face from the ack's
@@ -364,7 +377,7 @@ export default function DemoClient({ id }: { id: string }) {
   //                fail → the server's friendly error verbatim in the
   //                PromptBar error slot (incl. the retry cooldown, F1).
   function handleFlip(): void {
-    if (poster?.status === "ready" || poster?.status === "generating") return;
+    if (poster?.status === "ready" || poster?.status === "generating" || poster?.status === "updating") return;
     const socket = socketRef.current;
     const playerToken = playerTokenRef.current;
     if (!socket || !playerToken) return;

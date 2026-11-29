@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   errorSchema,
+  gmExtendTimerSchema,
   gmKickSchema,
   gmRegenGreetingSchema,
   gmRemoveItemSchema,
@@ -452,6 +453,10 @@ describe("gm / judge / reveal payloads", () => {
     expect(gmStopScoringSchema.parse({})).toEqual({});
     expect(() => gmStopBuildSchema.parse({ teamId: "t1" })).toThrow();
     expect(() => gmStopScoringSchema.parse({ teamId: "t1" })).toThrow();
+  });
+  it("gmExtendTimerSchema accepts only empty objects", () => {
+    expect(gmExtendTimerSchema.parse({})).toEqual({});
+    expect(() => gmExtendTimerSchema.parse({ seconds: 30 })).toThrow();
   });
 });
 

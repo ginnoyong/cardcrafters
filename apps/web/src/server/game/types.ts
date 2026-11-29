@@ -63,8 +63,7 @@ export type GameEvent =
   | { type: "timer:expired"; phase: Phase; now: number }
   | { type: "gm:pickWinner"; teamId: string; peoplesChoiceTeamId?: string; now: number }
   | { type: "reveal:ack"; now: number }
-  | { type: "reveal:extend"; now: number }
-  | { type: "reveal:auto-expired"; now: number }
+  | { type: "gm:extendTimer"; now: number }
   | { type: "gm:newRound"; now: number }
   | { type: "player:submitPrompt"; playerId: string; text: string; now: number }
   | { type: "player:join"; playerId: string; isNewPlayer: boolean; now: number };

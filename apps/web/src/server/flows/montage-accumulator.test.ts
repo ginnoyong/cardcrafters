@@ -721,8 +721,12 @@ describe("montage accumulator (staging-driven)", () => {
         styleHint: String(imageCall!.input.styleHint ?? ""),
       }),
     );
-    // And the style hint is the palette/mood pair — NEVER the sticker suffix.
-    expect(row?.promptText).toContain("palette #ff5a5f, #ffd166, joyful mood");
+    // And the style hint is the VERBALIZED palette/mood pair — NEVER the
+    // sticker suffix, and NEVER a raw hex (hexes in the prompt taught the
+    // model to paint swatch strips).
+    expect(row?.promptText).toContain("joyful mood");
+    expect(row?.promptText).toMatch(/a cohesive palette of .+, joyful mood/);
+    expect(row?.promptText).not.toMatch(/#[0-9a-f]{6}/i);
     expect(row?.promptText).not.toContain("sticker");
   });
 

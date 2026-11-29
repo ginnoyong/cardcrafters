@@ -32,11 +32,9 @@
  *  - REVEAL/RESULTS: PresenterTeamStage with per-viewed-team banners: the
  *    brass "🏆 WINNER" banner only when the viewed team IS the winner, the
  *    sage "👏 Crowd Favourite" banner only when it is the People's Choice.
- *    REVEAL adds "Add 30 more seconds" (reveal:extend) and "Show results"
- *    (reveal:ack — the server allows GM OR presenter; the hub also
- *    auto-expires REVEAL after 30 s, the button just moves things along) to
- *    the stage header; both phases add a Return button back to the GM
- *    console. RESULTS keeps the public standings list (shared
+ *    REVEAL adds "Show results" (reveal:ack — the server allows GM OR
+ *    presenter) to the stage header; both phases add a Return button back
+ *    to the GM console. RESULTS keeps the public standings list (shared
  *    components/Standings.tsx, fed by the winnerAnnounced payload) below
  *    the stage.
  */
@@ -222,15 +220,13 @@ function PresenterBoard({
   const remaining = useCountdown(snapshot?.phaseEndsAt ?? null, snapshot?.serverNow ?? Date.now());
 
   // REVEAL → RESULTS via reveal:ack ("Show results" button). The server
-  // allows GM OR presenter; failure surfaces once in the banner (the hub's
-  // 30 s auto-expiry still moves the game to RESULTS as a backstop).
-  // Both reveal buttons carry a busy flag (the pickingWinner pattern): a
-  // double-click racing the ack after a phase flip would emit a second
-  // reveal:ack/reveal:extend that lands after REVEAL and surfaces a
-  // spurious "Could not show the results yet." error. Cleared when the ack
-  // settles (the phase change unmounts the buttons on success anyway).
+  // allows GM OR presenter; failure surfaces once in the banner. The
+  // button carries a busy flag (the pickingWinner pattern): a double-click
+  // racing the ack after a phase flip would emit a second reveal:ack that
+  // lands after REVEAL and surfaces a spurious "Could not show the results
+  // yet." error. Cleared when the ack settles (the phase change unmounts
+  // the button on success anyway).
   const [showingResults, setShowingResults] = useState(false);
-  const [extendingReveal, setExtendingReveal] = useState(false);
   const showResults = useCallback(async (): Promise<void> => {
     const socket = socketRef.current;
     if (!socket || showingResults) return;
@@ -254,22 +250,6 @@ function PresenterBoard({
   const returnToGm = useCallback((): void => {
     window.location.assign(`/gm?code=${encodeURIComponent(code)}`);
   }, [code]);
-
-  // Keep the reveal on screen for another 30 s (reveal:extend — same socket,
-  // same ack shape as reveal:ack; the server only honours it during REVEAL).
-  const extendReveal = useCallback(async (): Promise<void> => {
-    const socket = socketRef.current;
-    if (!socket || extendingReveal) return;
-    setExtendingReveal(true);
-    try {
-      const ack = await emitAck<AckResult>(socket, "reveal:extend", {});
-      if (!ack.ok) setError(ack.error ?? "Could not extend the reveal.");
-    } catch {
-      setError("Could not reach the game server — please try again.");
-    } finally {
-      setExtendingReveal(false);
-    }
-  }, [extendingReveal]);
 
   // One-at-a-time stage (SCORING onward): which team's showcase fills the
   // screen. Wrap-around prev/next; the index clamps when the team count
@@ -606,21 +586,9 @@ function PresenterBoard({
                   Return
                 </button>
               ) : null}
-              {/* REVEAL: the presenter can extend the reveal window and
-                  move the room to RESULTS — both handlers already existed
-                  (reveal:extend / reveal:ack; the server allows GM OR
-                  presenter) but had no buttons on this surface. */}
-              {snapshot.phase === PHASE.REVEAL ? (
-                <button
-                  type="button"
-                  className="cc-btn"
-                  data-testid="presenter-reveal-extend"
-                  disabled={extendingReveal}
-                  onClick={() => void extendReveal()}
-                >
-                  {extendingReveal ? "Working…" : "Add 30 seconds"}
-                </button>
-              ) : null}
+              {/* REVEAL: the presenter moves the room to RESULTS — REVEAL is
+                  manual-only (reveal:ack; the server allows GM OR
+                  presenter). */}
               {snapshot.phase === PHASE.REVEAL ? (
                 <button
                   type="button"

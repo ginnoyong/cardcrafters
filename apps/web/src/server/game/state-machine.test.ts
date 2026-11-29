@@ -122,17 +122,14 @@ describe("happy path: full round LOBBY → RESULTS → GREETINGS (round 2)", () 
     expect(state.phase).toBe(PHASE.REVEAL);
     expect(state.winnerTeamId).toBe("team-a");
     expect(state.peoplesChoiceTeamId).toBe("team-b");
-    expect(effectTypes(r.effects)).toEqual(["announceWinner", "emit", "startTimer"]);
-    // REVEAL auto-expires: phaseEndsAt is NOW + REVEAL_AUTO_EXPIRE_SECONDS,
-    // persisted on the state AND included in the phaseChanged payload so the
-    // hub can arm the timer and clients can show the countdown.
-    expect(state.phaseEndsAt).toBe(NOW + 30_000);
+    expect(effectTypes(r.effects)).toEqual(["announceWinner", "emit"]);
+    // REVEAL is manual-only: no timer is armed and phaseEndsAt is cleared —
+    // the GM advances to RESULTS via reveal:ack.
+    expect(state.phaseEndsAt).toBeUndefined();
     expect(emitOf(r.effects).payload).toMatchObject({
       phase: PHASE.REVEAL,
-      phaseEndsAt: NOW + 30_000,
       serverNow: NOW,
     });
-    expect(r.effects[2]).toEqual({ type: "startTimer", phase: PHASE.REVEAL, endsAt: NOW + 30_000 });
     // The announceWinner effect carries the picks for the hub to persist/broadcast.
     const winner = r.effects.find((e) => e.type === "announceWinner");
     expect(winner).toMatchObject({ type: "announceWinner", teamId: "team-a", peoplesChoiceTeamId: "team-b" });
@@ -242,81 +239,71 @@ describe("untimed config: no startTimer effects", () => {
   });
 });
 
-describe("reveal:auto-expired + reveal timer expiry (30s driver in the hub)", () => {
-  it("REVEAL + reveal:auto-expired → RESULTS with the timer cleared", () => {
-    const state = mkState({ phase: PHASE.REVEAL, winnerTeamId: "team-a" });
-    const r = transition(state, { type: "reveal:auto-expired", now: NOW + 30_000 });
+describe("gm:extendTimer — push the running BUILD/SCORING deadline out by 1 minute", () => {
+  it("BUILD + gm:extendTimer → phaseEndsAt = old + 30s, phaseChanged re-emit + timer re-armed", () => {
+    const oldEndsAt = NOW + 60_000;
+    const state = mkState({ phase: PHASE.BUILD, phaseEndsAt: oldEndsAt });
+    const r = transition(state, { type: "gm:extendTimer", now: NOW });
     expect(r.ok).toBe(true);
     if (!r.ok) return;
-    expect(r.state.phase).toBe(PHASE.RESULTS);
-    expect(r.state.phaseEndsAt).toBeUndefined();
-    expect(effectTypes(r.effects)).toEqual(["emit", "clearTimer"]);
-  });
-
-  it("REVEAL + timer:expired → RESULTS with the timer cleared (recovered timer after restart)", () => {
-    const state = mkState({ phase: PHASE.REVEAL, winnerTeamId: "team-a", phaseEndsAt: NOW + 30_000 });
-    const r = transition(state, { type: "timer:expired", phase: PHASE.REVEAL, now: NOW + 30_000 });
-    expect(r.ok).toBe(true);
-    if (!r.ok) return;
-    expect(r.state.phase).toBe(PHASE.RESULTS);
-    expect(r.state.phaseEndsAt).toBeUndefined();
-    expect(effectTypes(r.effects)).toEqual(["emit", "clearTimer"]);
-    expect(emitOf(r.effects).payload).toMatchObject({
-      phase: PHASE.RESULTS,
-      round: 1,
-      serverNow: NOW + 30_000,
-    });
-  });
-
-  it("timer:expired with a mismatched phase during REVEAL is rejected", () => {
-    const state = mkState({ phase: PHASE.REVEAL, winnerTeamId: "team-a" });
-    const r = transition(state, { type: "timer:expired", phase: PHASE.SCORING, now: NOW });
-    expect(r).toEqual({ ok: false, reason: expect.any(String) });
-  });
-});
-
-describe("reveal:extend — the clickable banner resets the 30s REVEAL timer", () => {
-  it("REVEAL + reveal:extend resets phaseEndsAt and re-arms the timer", () => {
-    const pickedAt = NOW;
-    const extendAt = NOW + 10_000;
-    const state = mkState({
-      phase: PHASE.REVEAL,
-      winnerTeamId: "team-a",
-      phaseEndsAt: pickedAt + 30_000,
-    });
-    const r = transition(state, { type: "reveal:extend", now: extendAt });
-    expect(r.ok).toBe(true);
-    if (!r.ok) return;
-    // Phase label stays REVEAL; the auto-expiry restarts from the extend time.
-    expect(r.state.phase).toBe(PHASE.REVEAL);
-    expect(r.state.phaseEndsAt).toBe(extendAt + 30_000);
-    // clearTimer THEN startTimer — the hub ends up with exactly ONE armed
-    // REVEAL timer (the timer service replaces anyway, but the order makes
-    // the intent explicit).
+    expect(r.state.phase).toBe(PHASE.BUILD);
+    expect(r.state.phaseEndsAt).toBe(oldEndsAt + 60_000);
+    // clearTimer THEN startTimer — the hub ends up with exactly ONE armed timer.
     expect(effectTypes(r.effects)).toEqual(["clearTimer", "emit", "startTimer"]);
     expect(r.effects[2]).toEqual({
       type: "startTimer",
-      phase: PHASE.REVEAL,
-      endsAt: extendAt + 30_000,
+      phase: PHASE.BUILD,
+      endsAt: oldEndsAt + 60_000,
     });
-    // The same-phase phaseChanged re-emit carries the new phaseEndsAt so the
-    // clients' countdowns resync (the reducer always adopts a payload
-    // phaseEndsAt — no round bump needed).
+    // Same-phase phaseChanged re-emit carries the new phaseEndsAt so clients'
+    // countdowns resync (the reducer always adopts a payload phaseEndsAt).
     expect(emitOf(r.effects).payload).toMatchObject({
-      phase: PHASE.REVEAL,
+      phase: PHASE.BUILD,
       round: 1,
-      phaseEndsAt: extendAt + 30_000,
-      serverNow: extendAt,
+      phaseEndsAt: oldEndsAt + 60_000,
+      serverNow: NOW,
     });
   });
 
-  it("reveal:extend outside REVEAL is rejected", () => {
-    for (const phase of [PHASE.JUDGING, PHASE.RESULTS, PHASE.BUILD, PHASE.LOBBY]) {
+  it("SCORING + gm:extendTimer extends the scoring deadline too", () => {
+    const oldEndsAt = NOW + 45_000;
+    const state = mkState({ phase: PHASE.SCORING, phaseEndsAt: oldEndsAt });
+    const r = transition(state, { type: "gm:extendTimer", now: NOW });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.state.phase).toBe(PHASE.SCORING);
+    expect(r.state.phaseEndsAt).toBe(oldEndsAt + 60_000);
+    expect(r.effects[2]).toEqual({
+      type: "startTimer",
+      phase: PHASE.SCORING,
+      endsAt: oldEndsAt + 60_000,
+    });
+  });
+
+  it("clock skew: the deadline never shrinks (Math.max guards serverNow > phaseEndsAt)", () => {
+    const oldEndsAt = NOW + 60_000;
+    const state = mkState({ phase: PHASE.BUILD, phaseEndsAt: oldEndsAt });
+    const r = transition(state, { type: "gm:extendTimer", now: oldEndsAt + 10_000 });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.state.phaseEndsAt).toBe(oldEndsAt + 10_000 + 60_000);
+  });
+
+  it("untimed BUILD (no phaseEndsAt) → rejected", () => {
+    const state = mkState({ phase: PHASE.BUILD });
+    const r = transition(state, { type: "gm:extendTimer", now: NOW });
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.reason).toBe("No timer is running for this phase.");
+  });
+
+  it("wrong phase → rejected (REVEAL is manual-only; JUDGING has no timer)", () => {
+    for (const phase of [PHASE.REVEAL, PHASE.JUDGING, PHASE.LOBBY, PHASE.RESULTS] as const) {
       const state = mkState({ phase });
-      const r = transition(state, { type: "reveal:extend", now: NOW });
+      const r = transition(state, { type: "gm:extendTimer", now: NOW });
       expect(r.ok).toBe(false);
       if (r.ok) return;
-      expect(r.reason).toContain("REVEAL");
+      expect(r.reason).toBe("Timers can only be extended while building or rating.");
     }
   });
 });

@@ -1231,13 +1231,19 @@ describe("scoring phase end-to-end", () => {
 
     const announced = await winnerPromise;
     expect(announced.winnerTeamId).toBe(teamAId);
+    // EVERY team gets a row now: only B was scored; A and C are zero-vote
+    // rows (0 avg · 0 votes) sunk below the scored team, tie broken by
+    // label asc. cardIds stay the anonymous scoring-order mapping.
     expect(announced.standings).toEqual([
       { teamId: teamBId, label: "B", cardId: cardB, avg: 7, count: 1 },
+      { teamId: teamAId, label: "A", cardId: ownCardA, avg: 0, count: 0 },
+      { teamId: teamCId, label: "C", cardId: cardCId, avg: 0, count: 0 },
     ]);
     expect(announced.peoplesChoiceTeamId).toBe(teamBId);
 
-    // REVEAL → RESULTS via reveal:ack (done PROMPTLY: pickWinner armed a real
-    // 30s auto-expire timer; srv.close() → hub.shutdown() clears it anyway).
+    // REVEAL → RESULTS via reveal:ack (REVEAL is manual-only: no timer is
+    // armed on pickWinner anymore, so there is nothing to clean up before
+    // srv.close()).
     const reveal = await emitAck<{ ok: boolean; phase?: string }>(gm, "reveal:ack", {});
     expect(reveal.ok).toBe(true);
     expect(reveal.phase).toBe("RESULTS");
@@ -1455,78 +1461,88 @@ describe("presenter scoring tallies (sync:full + scores:update)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// reveal:extend — GM/presenter keep the REVEAL on screen for another 30 s.
-// The ack carries { phase, phaseEndsAt } and the reset countdown is visible
-// to clients through the next sync:full (sync:resync). Outside REVEAL the
-// handler refuses (ok:false) — the state machine is the single gatekeeper.
+// gm:extendTimer — GM pushes the running BUILD/SCORING deadline out by 1 minute.
+// The ack carries { phase, phaseEndsAt } and the updated deadline reaches
+// every client via the same-phase phaseChanged re-emit. Players are refused
+// (GM only) — the state machine is the single gatekeeper.
 // ---------------------------------------------------------------------------
 
-describe("reveal:extend (keep the reveal on screen)", () => {
-  /** Drive the game LOBBY→…→REVEAL via hub events (pickWinner arms the real
-   *  30 s auto-expiry timer — afterEach's srv.close() shuts the hub down). */
-  async function createGameInReveal(): Promise<{ id: string; code: string }> {
+describe("gm:extendTimer (+1 min on the running BUILD/SCORING timer)", () => {
+  /** Drive the game LOBBY→BUILD via hub events (approveGreetings arms the
+   *  real BUILD timer from DEFAULT_CARD_CONFIG — afterEach's srv.close()
+   *  shuts the hub down). */
+  async function createGameInBuild(): Promise<{ id: string; code: string; joinToken: string }> {
     const setup = await hub.createGame(DEFAULT_CARD_CONFIG, { teamCount: 2 });
-    const teams = await repo.listTeams(setup.game.id);
     const now = Date.now();
     for (const event of [
-      { type: "gm:setTheme", theme: "Extend reveal", now },
+      { type: "gm:setTheme", theme: "Extend timer", now },
       { type: "gm:approveGreetings", now },
-      { type: "gm:stopBuild", now },
-      { type: "gm:stopScoring", now },
-      { type: "gm:pickWinner", teamId: teams[0]!.id, now },
     ] as const) {
       const r = await hub.applyEvent(setup.game.id, event);
       if (!r.ok) throw new Error(`${event.type} failed: ${r.reason}`);
     }
-    return { id: setup.game.id, code: setup.game.code };
+    return { id: setup.game.id, code: setup.game.code, joinToken: setup.teams[0]!.joinToken };
   }
 
-  it("REVEAL: acks ok with phaseEndsAt > before, and resync shows the reset", { timeout: 10_000 }, async () => {
-    const { id, code } = await createGameInReveal();
+  it("GM: acks ok with the extended phaseEndsAt; a player receives the phaseChanged re-emit", { timeout: 10_000 }, async () => {
+    const { id, code, joinToken } = await createGameInBuild();
     const before = (await hub.runtimeState(id)).phaseEndsAt ?? 0;
+
+    // A player socket listens for the same-phase phaseChanged re-emit (join
+    // FIRST so the socket is in the game room before the GM extends).
+    const player = connect({ joinToken, role: "player" });
+    const joined = await emitAck<{ ok: boolean; identity: { playerId: string; teamId: string } }>(
+      player,
+      "join",
+      { role: "player", joinToken, nickname: "Spectator" },
+    );
+    expect(joined.ok).toBe(true);
+    const phaseChangedPromise = waitFor<{ phase: string; phaseEndsAt?: number }>(
+      player,
+      "phaseChanged",
+    );
 
     const gm = connect({ role: "gm", gameCode: code });
     await emitAck(gm, "join", { role: "gm", joinToken: code });
 
     const extend = await emitAck<{ ok: boolean; phase?: string; phaseEndsAt?: number }>(
       gm,
-      "reveal:extend",
+      "gm:extendTimer",
       {},
     );
     expect(extend.ok).toBe(true);
-    expect(extend.phase).toBe("REVEAL");
+    expect(extend.phase).toBe("BUILD");
     expect(typeof extend.phaseEndsAt).toBe("number");
-    // The countdown restarts from the extend time (now + 30 s > old deadline).
-    expect(extend.phaseEndsAt!).toBeGreaterThan(before);
+    // The deadline moves out by exactly 1 minute from the persisted deadline.
+    expect(extend.phaseEndsAt!).toBe(before + 60_000);
 
-    // A client resync sees the SAME reset deadline (the reducer adopts the
-    // re-emitted phaseEndsAt; the persisted state carries it too).
-    const resynced = new Promise<Record<string, unknown>>((resolve) => gm.once("sync:full", resolve));
-    await emitAck(gm, "sync:resync", {});
-    const raw = await resynced;
-    expect(raw.phase).toBe("REVEAL");
-    expect(raw.phaseEndsAt).toBe(extend.phaseEndsAt);
+    // The player's phaseChanged re-emit carries the SAME new deadline.
+    const changed = await phaseChangedPromise;
+    expect(changed.phase).toBe("BUILD");
+    expect(changed.phaseEndsAt).toBe(extend.phaseEndsAt);
 
+    player.close();
     gm.close();
   });
 
-  it("RESULTS: acks ok:false (extend is REVEAL-only)", { timeout: 10_000 }, async () => {
-    const { id, code } = await createGameInReveal();
-    const acked = await hub.applyEvent(id, { type: "reveal:ack", now: Date.now() });
-    if (!acked.ok) throw new Error(`reveal:ack failed: ${acked.reason}`);
-    expect(acked.state.phase).toBe("RESULTS");
-
-    const gm = connect({ role: "gm", gameCode: code });
-    await emitAck(gm, "join", { role: "gm", joinToken: code });
+  it("player: acks ok:false (extend is GM-only)", { timeout: 10_000 }, async () => {
+    const { code, joinToken } = await createGameInBuild();
+    const player = connect({ joinToken, role: "player" });
+    const joined = await emitAck<{ ok: boolean }>(player, "join", {
+      role: "player",
+      joinToken,
+      nickname: "Sneaky",
+    });
+    expect(joined.ok).toBe(true);
 
     const extend = await emitAck<{ ok: boolean; error?: string; reason?: string }>(
-      gm,
-      "reveal:extend",
+      player,
+      "gm:extendTimer",
       {},
     );
     expect(extend.ok).toBe(false);
 
-    gm.close();
+    player.close();
   });
 });
 // ---------------------------------------------------------------------------

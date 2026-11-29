@@ -75,6 +75,7 @@ import { AiBudgetExceededError } from "../ai/errors";
 import type { MontageAi } from "../layout/montage";
 import type { LayoutEmit } from "../layout/engine";
 import { gradePoster, deriveGradingFromStyle } from "../render/card-render";
+import { verbalizePalette } from "./verbalize-palette";
 
 const here = path.dirname(fileURLToPath(import.meta.url)); // .../src/server/flows
 
@@ -420,10 +421,11 @@ async function runGenPass(
     // and must never reach the poster tasks — that language is what turned
     // the full-bleed poster back into loose die-cut stickers. The poster
     // chain gets only a minimal color/mood hint derived from the SAME style
-    // pack (palette hexes + mood), keeping the deck's identity without the
-    // sticker framing.
+    // pack (palette VERBALIZED to colour names + mood — raw hexes in the
+    // prompt taught the model to paint swatch strips), keeping the deck's
+    // identity without the sticker framing.
     const styleHint = style
-      ? `palette ${style.palette.join(", ")}, ${style.mood} mood`
+      ? `a cohesive palette of ${verbalizePalette(style.palette)}, ${style.mood} mood`
       : "";
     const theme = game?.theme ?? "";
     // Text-size hint for the greeting: scales INVERSELY with the greeting's

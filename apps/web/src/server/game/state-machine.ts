@@ -12,7 +12,6 @@
 
 import {
   PHASE,
-  REVEAL_AUTO_EXPIRE_SECONDS,
   type CardConfig,
   type Phase,
 } from "@cardcrafters/shared";
@@ -185,23 +184,7 @@ export function transition(
         }
         return endScoring(state, event.now);
       }
-      if (state.phase === PHASE.REVEAL) {
-        // Hub-armed REVEAL auto-expiry (30s) — identical outcome to
-        // reveal:auto-expired: RESULTS with the timer cleared.
-        if (event.phase !== state.phase) {
-          return { ok: false, reason: "timer:expired for a phase other than the current one" };
-        }
-        const next = nextState(state, { phase: PHASE.RESULTS, phaseEndsAt: undefined });
-        return {
-          ok: true,
-          state: next,
-          effects: [
-            phaseChangedEmit(state.gameId, { phase: PHASE.RESULTS, round: state.round, serverNow: event.now }),
-            { type: "clearTimer" },
-          ],
-        };
-      }
-      return { ok: false, reason: `timer:expired is only valid in BUILD, SCORING or REVEAL (current: ${state.phase})` };
+      return { ok: false, reason: `timer:expired is only valid in BUILD or SCORING (current: ${state.phase})` };
     }
 
     // ---------------------------------------------------------------------
@@ -216,19 +199,16 @@ export function transition(
 
     // ---------------------------------------------------------------------
     // JUDGING → REVEAL with the GM's picks. The winnerAnnounced socket emit
-    // is the hub's job; the machine only advances the phase.
+    // is the hub's job; the machine only advances the phase. REVEAL is
+    // manual-only — no timer is armed; the GM advances via reveal:ack.
     // ---------------------------------------------------------------------
     case "gm:pickWinner": {
       if (state.phase !== PHASE.JUDGING) {
         return { ok: false, reason: `gm:pickWinner is only valid in JUDGING (current: ${state.phase})` };
       }
-      // REVEAL auto-expires after REVEAL_AUTO_EXPIRE_SECONDS (hub-armed):
-      // phaseEndsAt is persisted so hydrateTimers recovers the countdown after
-      // a server restart; the explicit reveal:ack path clears the timer.
-      const phaseEndsAt = timerEndsAt(REVEAL_AUTO_EXPIRE_SECONDS, event.now);
       const next = nextState(state, {
         phase: PHASE.REVEAL,
-        phaseEndsAt,
+        phaseEndsAt: undefined,
         winnerTeamId: event.teamId,
         peoplesChoiceTeamId: event.peoplesChoiceTeamId,
       });
@@ -239,61 +219,57 @@ export function transition(
           ? { peoplesChoiceTeamId: event.peoplesChoiceTeamId }
           : {}),
       };
-      const effects: Effect[] = [
-        winnerEffect,
-        phaseChangedEmit(state.gameId, {
-          phase: PHASE.REVEAL,
-          round: state.round,
-          phaseEndsAt,
-          serverNow: event.now,
-        }),
-      ];
-      if (phaseEndsAt !== undefined) {
-        effects.push({ type: "startTimer", phase: PHASE.REVEAL, endsAt: phaseEndsAt });
-      }
-      return { ok: true, state: next, effects };
-    }
-
-    // ---------------------------------------------------------------------
-    // reveal:extend — keep the reveal on screen for another 30 s. ONLY valid
-    // in REVEAL: the phase label stays REVEAL, phaseEndsAt resets to
-    // now + REVEAL_AUTO_EXPIRE_SECONDS (persisted so hydrateTimers recovers
-    // it), and the countdown resyncs via the same-phase phaseChanged re-emit
-    // (the client reducer always adopts a payload phaseEndsAt). Effects:
-    // clearTimer THEN startTimer — the timer service re-arms cleanly, leaving
-    // exactly one armed REVEAL timer.
-    // ---------------------------------------------------------------------
-    case "reveal:extend": {
-      if (state.phase !== PHASE.REVEAL) {
-        return { ok: false, reason: `reveal:extend is only valid in REVEAL (current: ${state.phase})` };
-      }
-      const phaseEndsAt = timerEndsAt(REVEAL_AUTO_EXPIRE_SECONDS, event.now);
-      const next = nextState(state, { phaseEndsAt });
-      const effects: Effect[] = [
-        { type: "clearTimer" },
-        phaseChangedEmit(state.gameId, {
-          phase: PHASE.REVEAL,
-          round: state.round,
-          phaseEndsAt,
-          serverNow: event.now,
-        }),
-      ];
-      if (phaseEndsAt !== undefined) {
-        effects.push({ type: "startTimer", phase: PHASE.REVEAL, endsAt: phaseEndsAt });
-      }
       return {
         ok: true,
         state: next,
-        effects,
+        effects: [
+          winnerEffect,
+          phaseChangedEmit(state.gameId, {
+            phase: PHASE.REVEAL,
+            round: state.round,
+            serverNow: event.now,
+          }),
+        ],
       };
     }
 
     // ---------------------------------------------------------------------
-    // REVEAL → RESULTS (presenter ack, the hub's 30s auto-expiry timer, or
-    // a recovered timer:expired after a restart — all share one branch).
+    // gm:extendTimer — GM pushes the running BUILD/SCORING deadline out by
+    // 60 s (1 minute). The deadline never shrinks (Math.max guards clock skew between
+    // serverNow and the persisted phaseEndsAt). Effects mirror other same-
+    // phase timer updates: clearTimer THEN startTimer, with a same-phase
+    // phaseChanged re-emit (the client reducer always adopts a payload
+    // phaseEndsAt), leaving exactly one armed timer.
     // ---------------------------------------------------------------------
-    case "reveal:ack":
-    case "reveal:auto-expired": {
+    case "gm:extendTimer": {
+      if (state.phase !== PHASE.BUILD && state.phase !== PHASE.SCORING) {
+        return { ok: false, reason: "Timers can only be extended while building or rating." };
+      }
+      if (state.phaseEndsAt == null) {
+        return { ok: false, reason: "No timer is running for this phase." };
+      }
+      const phaseEndsAt = Math.max(state.phaseEndsAt, event.now) + 60_000;
+      const next = nextState(state, { phaseEndsAt });
+      return {
+        ok: true,
+        state: next,
+        effects: [
+          { type: "clearTimer" },
+          phaseChangedEmit(state.gameId, {
+            phase: state.phase,
+            round: state.round,
+            phaseEndsAt,
+            serverNow: event.now,
+          }),
+          { type: "startTimer", phase: state.phase, endsAt: phaseEndsAt },
+        ],
+      };
+    }
+
+    // ---------------------------------------------------------------------
+    // REVEAL → RESULTS (presenter or GM ack — the only way out of REVEAL).
+    // ---------------------------------------------------------------------
+    case "reveal:ack": {
       if (state.phase !== PHASE.REVEAL) {
         return { ok: false, reason: `reveal acknowledgement is only valid in REVEAL (current: ${state.phase})` };
       }

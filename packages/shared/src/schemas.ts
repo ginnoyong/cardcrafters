@@ -352,6 +352,8 @@ export type ScoreSubmitPayload = z.infer<typeof scoreSubmitSchema>;
 export const gmStopBuildSchema = z.object({}).strict();
 /** GM ends SCORING early → JUDGING ("Go to judging" button). */
 export const gmStopScoringSchema = z.object({}).strict();
+/** GM extends the running BUILD/SCORING timer by 1 minute ("+1 min" button). */
+export const gmExtendTimerSchema = z.object({}).strict();
 
 export const gmRemoveItemSchema = z.object({ itemId: z.string().min(1) }).strict();
 export const gmKickSchema = z.object({ playerId: z.string().min(1) }).strict();

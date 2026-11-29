@@ -50,11 +50,12 @@ const K = baseFit(CARD);
 /** The player's AI-poster lifecycle (client mirror of the server's
  *  DemoPosterState minus width/height — the poster renders full-bleed with
  *  object-fit cover, so the intrinsic size is irrelevant here). */
-export type DemoPosterStatus = "none" | "generating" | "ready" | "failed";
+export type DemoPosterStatus = "none" | "generating" | "ready" | "updating" | "failed";
 
 export interface DemoPosterView {
   status: DemoPosterStatus;
-  /** Set ONLY when status is "ready" (the server's /static/... poster URL). */
+  /** Set when status is "ready" — and KEPT while "updating" (an auto-regen
+   *  in flight), so the OLD poster keeps rendering until the new one lands. */
   imageUrl?: string;
 }
 
@@ -121,6 +122,7 @@ const FACE_STYLE: CSSProperties = {
  *  (generating / no-poster), adapted for the demo's retry-on-failure flow. */
 function backNote(status: DemoPosterStatus): string {
   if (status === "generating") return "AI poster still generating…";
+  if (status === "updating") return "Updating the AI poster…";
   if (status === "failed") return "No AI poster was generated — tap to try again.";
   return "AI poster coming soon…";
 }
@@ -138,7 +140,9 @@ export default function DemoCard({
   // taps, mirroring the real game's card).
   const [showPoster, setShowPoster] = useState(false);
 
-  const posterReady = poster?.status === "ready" && typeof poster.imageUrl === "string";
+  // "updating" (an auto-regen in flight) keeps the old poster rendering.
+  const posterReady =
+    (poster?.status === "ready" || poster?.status === "updating") && typeof poster.imageUrl === "string";
   // Flip affordance (TeamMiniCanvas's is-flippable conditional): there must
   // be something to flip TO — ≥1 ready sticker (a poster can be requested)
   // or a poster already generating/ready/failed. With 0 stickers and no
@@ -339,9 +343,9 @@ export default function DemoCard({
       {/* Live generation status UNDER the card (real game's .cc-montage-status
           convention) — polite live region so screen readers hear the
           transition without it being an alert. */}
-      {poster?.status === "generating" ? (
+      {poster?.status === "generating" || poster?.status === "updating" ? (
         <p className="cc-montage-status" aria-live="polite" data-testid="demo-poster-status" style={{ textAlign: "center" }}>
-          Generating poster…
+          {poster.status === "updating" ? "Updating the AI poster…" : "Generating poster…"}
         </p>
       ) : null}
     </div>

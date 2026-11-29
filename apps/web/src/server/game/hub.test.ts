@@ -251,6 +251,29 @@ describe("applyEvent", () => {
     hub.shutdown();
   });
 
+  it("gm:extendTimer persists phaseEndsAt +30s and re-arms the hub timer", async () => {
+    const { hub, repo } = makeHub();
+    const { game } = await hub.createGame(DEFAULT_CARD_CONFIG, { teamCount: 1 });
+    await hub.applyEvent(game.id, { type: "gm:setTheme", theme: "Birthday", now: NOW });
+    await hub.applyEvent(game.id, { type: "gm:approveGreetings", now: NOW });
+
+    const before = (await repo.getGame(game.id))!.phaseEndsAt;
+    expect(before).not.toBeNull();
+
+    const result = await hub.applyEvent(game.id, { type: "gm:extendTimer", now: NOW });
+    expect(result.ok).toBe(true);
+
+    // The repo row carries the pushed-out deadline...
+    const after = (await repo.getGame(game.id))!.phaseEndsAt;
+    expect(after).toBe(before! + 60_000);
+
+    // ...and exactly one hub timer is armed for the new deadline.
+    expect(hub.timers.isArmed(game.id)).toBe(true);
+    expect(hub.timers.armedFor(game.id)?.endsAt).toBe(after);
+
+    hub.shutdown();
+  });
+
   it("seq increments monotonically across emits within a game", async () => {
     const { hub, sent } = makeHub();
     const { game } = await hub.createGame(DEFAULT_CARD_CONFIG, { teamCount: 1 });
@@ -503,5 +526,152 @@ describe("preScoring hook", () => {
     expect(order?.cards).toHaveLength(2);
     expect(sent.filter((s) => s.room === gm).map((s) => s.event)).toContain("scoring:started");
     expect(teams).toHaveLength(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// buildStandings (via winnerAnnounced) — EVERY team gets a row; zero-vote
+// teams sink to the bottom; ties break by letter.
+// ---------------------------------------------------------------------------
+
+describe("buildStandings — zero-vote teams included", () => {
+  it("3 teams, votes only for two → 3 standings rows, zero-vote team last, tie broken by letter", async () => {
+    const { repo, hub, sent } = makeHub();
+    const { game, teams } = await hub.createGame(DEFAULT_CARD_CONFIG, { teamCount: 3 });
+    const [teamA, teamB, teamC] = teams;
+
+    // Two voters in team A: team B's card gets 7+4 (avg 5.5, count 2) and
+    // team C's card gets a single 8 (avg 8, count 1). NOBODY rates team A —
+    // the zero-vote row must still appear (sunk to the bottom).
+    const v1 = await repo.createPlayer({
+      gameId: game.id,
+      teamId: teamA!.id,
+      nickname: "Voter1",
+      sessionToken: `st-${game.id}-v1`,
+    });
+    const v2 = await repo.createPlayer({
+      gameId: game.id,
+      teamId: teamA!.id,
+      nickname: "Voter2",
+      sessionToken: `st-${game.id}-v2`,
+    });
+    await repo.upsertScore({
+      gameId: game.id,
+      round: 1,
+      voterPlayerId: v1.id,
+      voterTeamId: teamA!.id,
+      targetTeamId: teamB!.id,
+      value: 7,
+    });
+    await repo.upsertScore({
+      gameId: game.id,
+      round: 1,
+      voterPlayerId: v2.id,
+      voterTeamId: teamA!.id,
+      targetTeamId: teamB!.id,
+      value: 4,
+    });
+    await repo.upsertScore({
+      gameId: game.id,
+      round: 1,
+      voterPlayerId: v1.id,
+      voterTeamId: teamA!.id,
+      targetTeamId: teamC!.id,
+      value: 8,
+    });
+
+    // Drive LOBBY → … → JUDGING → REVEAL (gm:pickWinner fires the
+    // announceWinner effect → winnerAnnounced carries the standings).
+    await hub.applyEvent(game.id, { type: "gm:setTheme", theme: "Space zoo", now: NOW });
+    await hub.applyEvent(game.id, { type: "gm:approveGreetings", now: NOW });
+    await hub.applyEvent(game.id, { type: "gm:stopBuild", now: NOW });
+    await hub.applyEvent(game.id, { type: "gm:stopScoring", now: NOW });
+    const pick = await hub.applyEvent(game.id, {
+      type: "gm:pickWinner",
+      teamId: teamB!.id,
+      now: NOW,
+    });
+    expect(pick.ok).toBe(true);
+    // REVEAL is manual-only: pickWinner clears the deadline instead of arming
+    // a new timer — nothing is armed and the row has no phaseEndsAt.
+    expect(hub.timers.isArmed(game.id)).toBe(false);
+    const revealRow = await repo.getGame(game.id);
+    expect(revealRow?.phase).toBe(PHASE.REVEAL);
+    expect(revealRow?.phaseEndsAt).toBeNull();
+    hub.shutdown();
+
+    const announced = sent.find((s) => s.event === "winnerAnnounced");
+    expect(announced).toBeDefined();
+    const standings = announced!.payload.standings as Array<{
+      teamId: string;
+      label: string;
+      cardId: string;
+      avg: number;
+      count: number;
+    }>;
+
+    // EVERY team appears — even the zero-vote one.
+    expect(standings).toHaveLength(3);
+
+    // Sorted avg desc: C (8, 1 vote) → B (5.5, 2 votes) → A (zero votes last).
+    expect(standings.map((r) => r.teamId)).toEqual([teamC!.id, teamB!.id, teamA!.id]);
+    expect(standings[0]).toMatchObject({ label: "C", avg: 8, count: 1 });
+    expect(standings[1]).toMatchObject({ label: "B", avg: 5.5, count: 2 });
+
+    // The zero-vote row renders as "0 avg · 0 votes" data and sinks LAST.
+    expect(standings[2]).toMatchObject({ teamId: teamA!.id, label: "A", avg: 0, count: 0 });
+
+    // cardId mapping logic unchanged: scoring order rows map team → card.
+    const order = (await repo.getGame(game.id))?.scoringOrder;
+    expect(order).not.toBeNull();
+    for (const row of standings) {
+      const card = order!.cards.find((c) => c.teamId === row.teamId);
+      expect(row.cardId).toBe(card!.cardId);
+    }
+  });
+
+  it("ties on avg AND count break by label asc (zero-vote teams sort A before C)", async () => {
+    const { repo, hub, sent } = makeHub();
+    const { game, teams } = await hub.createGame(DEFAULT_CARD_CONFIG, { teamCount: 3 });
+    const [, teamB, teamC] = teams;
+
+    // A single 6 for team C only — teams A and B both end at 0 votes → tie.
+    const voter = await repo.createPlayer({
+      gameId: game.id,
+      teamId: teamB!.id,
+      nickname: "Voter",
+      sessionToken: `st-${game.id}-voter`,
+    });
+    await repo.upsertScore({
+      gameId: game.id,
+      round: 1,
+      voterPlayerId: voter.id,
+      voterTeamId: teamB!.id,
+      targetTeamId: teamC!.id,
+      value: 6,
+    });
+
+    await hub.applyEvent(game.id, { type: "gm:setTheme", theme: "Space zoo", now: NOW });
+    await hub.applyEvent(game.id, { type: "gm:approveGreetings", now: NOW });
+    await hub.applyEvent(game.id, { type: "gm:stopBuild", now: NOW });
+    await hub.applyEvent(game.id, { type: "gm:stopScoring", now: NOW });
+    const pick = await hub.applyEvent(game.id, {
+      type: "gm:pickWinner",
+      teamId: teamC!.id,
+      now: NOW,
+    });
+    expect(pick.ok).toBe(true);
+    hub.shutdown();
+
+    const announced = sent.find((s) => s.event === "winnerAnnounced");
+    const standings = announced!.payload.standings as Array<{
+      teamId: string;
+      label: string;
+      avg: number;
+      count: number;
+    }>;
+    expect(standings.map((r) => r.label)).toEqual(["C", "A", "B"]);
+    expect(standings[1]).toMatchObject({ avg: 0, count: 0 });
+    expect(standings[2]).toMatchObject({ avg: 0, count: 0 });
   });
 });

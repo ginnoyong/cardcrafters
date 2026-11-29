@@ -45,10 +45,12 @@ The illustration must:
   The greeting's phrasing must be kept VERBATIM — do not reword, translate,
   or omit any part of it.
 - Text sizing: {{textSizeHint}} The text must fit ENTIRELY within the
-  lower-third band — no letter may extend below that boundary. Keep a clear
-  BOTTOM MARGIN: the last text line must end at least 8% of the image height
-  above the bottom edge — never place text at the extreme bottom of the
-  canvas (overflowing the canvas crops the text).
+  lower-third band — no letter may extend below that boundary. The greeting
+  sits within the lower third of a FULL-BLEED scene — the artwork continues
+  behind and below the text all the way to the bottom edge; keep roughly 8%
+  of clear space under the last line but NEVER leave a blank, empty, or
+  flat-colored band anywhere in the image (no blank bottom strip, no empty
+  margin band — the painted scene runs edge to edge).
 - The greeting text must fit within the CENTRAL 60% of the image width
   (portrait 3:4 composition — compose for a tall card; leave the outer 20%
   margins on each side free of text). Never run the greeting full-bleed edge
@@ -57,6 +59,9 @@ The illustration must:
 - Match the round theme's mood and be suitable for a family-friendly greeting
   card (no violence, no scary imagery; the ONLY text in the artwork is the
   greeting, rendered exactly as given).
+- Do NOT render color swatches, palette strips, hex codes, captions,
+  watermarks, frame borders, or any chart/UI-like strips — the ONLY text in
+  the artwork is the greeting itself.
 - Be one continuous paragraph of any length (longer rich descriptions are
   welcome), written as a direct image-model prompt (art style, lighting,
   color mood, composition order).
@@ -64,7 +69,7 @@ The illustration must:
 ---
 Round theme: {{theme}}
 Greeting text (render this verbatim as the hand-lettered greeting treatment in the lower third, sized to fit the CENTRAL 60% of the image width): {{greeting}}
-Text sizing: {{textSizeHint}} The text must fit ENTIRELY within the lower-third band, ending at least 8% of the image height above the bottom edge — no letter may extend below that boundary.
+Text sizing: {{textSizeHint}} The text must fit ENTIRELY within the lower-third band of the FULL-BLEED scene — the artwork continues behind and below the text all the way to the bottom edge; keep roughly 8% of clear space under the last line but NEVER leave a blank, empty, or flat-colored band anywhere in the image. No letter may extend below that boundary.
 Scene elements to include (all of them, named in the prompt): {{subjects}}
 
 Respond with ONLY this JSON (no markdown fences, no commentary):

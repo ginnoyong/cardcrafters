@@ -369,6 +369,14 @@ function WaitingScreen({ identity }: { identity: JoinIdentity }) {
     (snapshot?.standings.find((s) => s.teamId === snapshot.peoplesChoiceTeamId)?.label
       ? `Team ${snapshot.standings.find((s) => s.teamId === snapshot.peoplesChoiceTeamId)!.label}`
       : "");
+  // REVEAL/RESULTS payoff: the winning (and crowd-favourite) team's poster
+  // rides ABOVE the banner text (montageImageUrl is set for every team in
+  // the snapshot when its poster is READY — fallback/never-generated teams
+  // have it null/absent, which renders the plain text-only banner).
+  const winnerPoster =
+    snapshot?.teams.find((t) => t.id === snapshot?.winnerTeamId)?.montageImageUrl ?? null;
+  const peoplesChoicePoster =
+    snapshot?.teams.find((t) => t.id === snapshot?.peoplesChoiceTeamId)?.montageImageUrl ?? null;
   // Rated summary for JUDGING ("Your ratings: Team B: 7 · Team C: 5") —
   // open identity: card labels render as "Team {letter}" (cardDisplayLabel).
   const ratedSummary =
@@ -406,7 +414,7 @@ function WaitingScreen({ identity }: { identity: JoinIdentity }) {
   // judge boxes).
 
   // The countdown ticks during BUILD and SCORING (the two timed phases that
-  // matter to players; REVEAL's 30s auto-expiry is presenter/GM business).
+  // matter to players; REVEAL is manual-only, advanced by the presenter/GM).
   const timed = build || snapshot?.phase === PHASE.SCORING;
 
   // Build/scoring countdown (mm:ss) — a 1s tick while a timer is running.
@@ -720,9 +728,17 @@ function WaitingScreen({ identity }: { identity: JoinIdentity }) {
                   order (card first). */}
               {revealing || results ? (
                 <>
-                  <WinnerBanner label={winnerLabel || "…"} testId="player-winner-banner" />
+                  <WinnerBanner
+                    label={winnerLabel || "…"}
+                    posterUrl={winnerPoster}
+                    testId="player-winner-banner"
+                  />
                   {results && peoplesChoiceLabel ? (
-                    <PeoplesChoiceBanner label={peoplesChoiceLabel} testId="player-peoples-choice" />
+                    <PeoplesChoiceBanner
+                      label={peoplesChoiceLabel}
+                      posterUrl={peoplesChoicePoster}
+                      testId="player-peoples-choice"
+                    />
                   ) : null}
                   {snapshot.standings.length > 0 ? (
                     <StandingsList

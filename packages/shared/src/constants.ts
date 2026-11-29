@@ -36,6 +36,10 @@ export const DEMO_MAX_INFLIGHT = 2;
  *  poster AI calls bypass the per-game budget (no gameId), so unbounded
  *  retries would be unbounded spend (see demo-hub.ts requestPoster). */
 export const DEMO_POSTER_RETRY_COOLDOWN_MS = 30_000;
+/** Trailing-debounce delay (ms) before a READY demo poster auto-regenerates
+ *  after a NEW sticker lands on the same player's card (see demo-hub.ts
+ *  firePosterRegen) — rapid sticker bursts coalesce into one regeneration. */
+export const DEMO_POSTER_REGEN_DELAY_MS = 10_000;
 
 // ---------------------------------------------------------------------------
 // GM-configurable runtime limits — these are the DEFAULTS the GM can override
@@ -60,8 +64,6 @@ export const LIMITS = {
 export const BUILD_TIMER_SECONDS = 600;
 /** Default SCORING phase length in seconds (5 minutes). */
 export const SCORING_TIMER_SECONDS = 300;
-/** REVEAL auto-advances to RESULTS after this many seconds (hub-armed timer). */
-export const REVEAL_AUTO_EXPIRE_SECONDS = 30;
 /** Hard cap on ANY phase timer (24 h) — guards setTimeout overflow (2^31−1 ms). */
 export const MAX_TIMER_SECONDS = 24 * 60 * 60;
 
