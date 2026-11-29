@@ -29,12 +29,12 @@
  *  - JUDGING: PresenterTeamStage with the live tally chip and the prompt
  *    accordions ENABLED (promptText is public from JUDGING); Pick winner +
  *    Return ride the stage header's actions row.
- *  - REVEAL/RESULTS: PresenterTeamStage with per-viewed-team banners: the
- *    brass "🏆 WINNER" banner only when the viewed team IS the winner, the
- *    sage "👏 Crowd Favourite" banner only when it is the People's Choice.
- *    REVEAL adds "Show results" (reveal:ack — the server allows GM OR
- *    presenter) to the stage header; both phases add a Return button back
- *    to the GM console. RESULTS keeps the public standings list (shared
+ *  - RESULTS: PresenterTeamStage with per-viewed-team banners: the brass
+ *    "🏆 WINNER" banner only when the viewed team IS the winner, the sage
+ *    "👏 Crowd Favourite" banner only when it is the People's Choice, plus
+ *    a Return button back to the GM console. gm:pickWinner lands here
+ *    directly (no REVEAL stopover); legacy pre-merge rows in REVEAL render
+ *    the same stage. RESULTS keeps the public standings list (shared
  *    components/Standings.tsx, fed by the winnerAnnounced payload) below
  *    the stage.
  */
@@ -119,8 +119,8 @@ function PresenterBoard({
   const [connectionLost, setConnectionLost] = useState(false);
   const everConnectedRef = useRef(false);
 
-  // Live socket ref — the REVEAL "Show results" button emits reveal:ack over
-  // the SAME socket the board joined with.
+  // Live socket ref — the JUDGING "Pick winner" emit rides the SAME socket
+  // the board joined with.
   const socketRef = useRef<ReturnType<typeof createGameSocket> | null>(null);
 
   useEffect(() => {
@@ -218,28 +218,6 @@ function PresenterBoard({
   // timer rendered). Dead since the phase-timer UI landed elsewhere — now
   // wired into the header next to the connection dot.
   const remaining = useCountdown(snapshot?.phaseEndsAt ?? null, snapshot?.serverNow ?? Date.now());
-
-  // REVEAL → RESULTS via reveal:ack ("Show results" button). The server
-  // allows GM OR presenter; failure surfaces once in the banner. The
-  // button carries a busy flag (the pickingWinner pattern): a double-click
-  // racing the ack after a phase flip would emit a second reveal:ack that
-  // lands after REVEAL and surfaces a spurious "Could not show the results
-  // yet." error. Cleared when the ack settles (the phase change unmounts
-  // the button on success anyway).
-  const [showingResults, setShowingResults] = useState(false);
-  const showResults = useCallback(async (): Promise<void> => {
-    const socket = socketRef.current;
-    if (!socket || showingResults) return;
-    setShowingResults(true);
-    try {
-      const ack = await emitAck<AckResult>(socket, "reveal:ack", {});
-      if (!ack.ok) setError(ack.error ?? "Could not show the results yet.");
-    } catch {
-      setError("Could not reach the game server — please try again.");
-    } finally {
-      setShowingResults(false);
-    }
-  }, [showingResults]);
 
   // Return to the GM console — shared by EVERY presenter phase's Return
   // button (scoring stage, JUDGING/REVEAL/RESULTS stage headers).
@@ -586,31 +564,10 @@ function PresenterBoard({
                   Return
                 </button>
               ) : null}
-              {/* REVEAL: the presenter moves the room to RESULTS — REVEAL is
-                  manual-only (reveal:ack; the server allows GM OR
-                  presenter). */}
-              {snapshot.phase === PHASE.REVEAL ? (
-                <button
-                  type="button"
-                  className="cc-btn cc-btn-primary"
-                  data-testid="presenter-reveal-ack"
-                  disabled={showingResults}
-                  onClick={() => void showResults()}
-                >
-                  {showingResults ? "Working…" : "Show results"}
-                </button>
-              ) : null}
-              {snapshot.phase === PHASE.REVEAL ? (
-                <button
-                  type="button"
-                  className="cc-btn"
-                  data-testid="presenter-reveal-return"
-                  onClick={returnToGm}
-                >
-                  Return
-                </button>
-              ) : null}
-              {snapshot.phase === PHASE.RESULTS ? (
+              {/* RESULTS (REVEAL counts too — legacy pre-merge rows land
+                  there and gm:pickWinner now skips REVEAL entirely): one
+                  Return button back to the GM console. */}
+              {(snapshot.phase === PHASE.RESULTS || snapshot.phase === PHASE.REVEAL) ? (
                 <button
                   type="button"
                   className="cc-btn"

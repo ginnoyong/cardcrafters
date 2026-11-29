@@ -118,14 +118,15 @@ describe("hydrateTimers (boot reconciliation)", () => {
     expect(fired.some((f) => f.gameId === noTimer.id)).toBe(false);
   });
 
-  it("skips REVEAL games entirely (stale phaseEndsAt neither arms nor fires)", async () => {
+  it("auto-advances legacy REVEAL rows to RESULTS via reveal:ack at boot", async () => {
     const repo = new MemoryRepo();
     const { timers, fired } = makeTimers();
 
     const now = Date.now();
-    // Stale row left behind by a deploy that ran the old REVEAL auto-expiry:
-    // a REVEAL phase with an already-past phaseEndsAt must be ignored — no
-    // armed timer and no timer:expired fired mid-REVEAL at boot.
+    // Stale row left behind by a pre-merge deploy (gm:pickWinner used to
+    // stop in REVEAL): boot reconciliation must NOT skip it — it applies
+    // the legacy reveal:ack transition so the game lands in RESULTS instead
+    // of being stuck forever after a restart.
     const staleReveal = await repo.createGame({ config: { ...{ buildTimerSeconds: 0, scoringTimerSeconds: 0 } } as never });
     await repo.updateGame(staleReveal.id, { phase: PHASE.REVEAL, phaseEndsAt: now - 60_000 });
 
@@ -142,8 +143,11 @@ describe("hydrateTimers (boot reconciliation)", () => {
 
     await hydrateTimers(timers, hub, repo, now);
 
-    // No timer:expired for the stale REVEAL row.
-    expect(hubCalls).toEqual([]);
+    // The REVEAL row got exactly one reveal:ack (the state machine test
+    // covers the REVEAL → RESULTS transition itself).
+    expect(hubCalls).toEqual([
+      { gameId: staleReveal.id, event: { type: "reveal:ack", now } },
+    ]);
     expect(timers.isArmed(staleReveal.id)).toBe(false);
 
     // The BUILD game arms and expires as usual.

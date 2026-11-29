@@ -414,7 +414,7 @@ function WaitingScreen({ identity }: { identity: JoinIdentity }) {
   // judge boxes).
 
   // The countdown ticks during BUILD and SCORING (the two timed phases that
-  // matter to players; REVEAL is manual-only, advanced by the presenter/GM).
+  // matter to players; legacy REVEAL rows have no timer by definition).
   const timed = build || snapshot?.phase === PHASE.SCORING;
 
   // Build/scoring countdown (mm:ss) — a 1s tick while a timer is running.
@@ -733,7 +733,9 @@ function WaitingScreen({ identity }: { identity: JoinIdentity }) {
                     posterUrl={winnerPoster}
                     testId="player-winner-banner"
                   />
-                  {results && peoplesChoiceLabel ? (
+                  {/* Legacy REVEAL parity: pre-merge rows sit in REVEAL, so
+                      the People's Choice banner gates on either phase. */}
+                  {(revealing || results) && peoplesChoiceLabel ? (
                     <PeoplesChoiceBanner
                       label={peoplesChoiceLabel}
                       posterUrl={peoplesChoicePoster}

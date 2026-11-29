@@ -771,7 +771,6 @@ describe("reconnect state preservation (refresh regression)", () => {
       { type: "gm:stopBuild", now: Date.now() },
       { type: "gm:stopScoring", now: Date.now() },
       { type: "gm:pickWinner", teamId: teamAId, now: Date.now() },
-      { type: "reveal:ack", now: Date.now() },
       { type: "gm:newRound", now: Date.now() },
     ] as const) {
       const r = await hub.applyEvent(gameId, event);
@@ -837,7 +836,7 @@ describe("reconnect state preservation (refresh regression)", () => {
 // LABEL-ONLY card identities — Card A… — never teamName and never teamId),
 // score:submit acks + guards, live
 // anonymous scores:update, sync:full scoring/myScores shapes, then
-// judging:winner → reveal:ack → RESULTS.
+// judging:winner → RESULTS.
 // ---------------------------------------------------------------------------
 
 describe("scoring phase end-to-end", () => {
@@ -1237,7 +1236,7 @@ describe("scoring phase end-to-end", () => {
       { teamId: teamAId },
     );
     expect(pick.ok).toBe(true);
-    expect(pick.phase).toBe("REVEAL");
+    expect(pick.phase).toBe("RESULTS");
     expect(pick.peoplesChoiceTeamId).toBe(teamBId);
 
     const announced = await winnerPromise;
@@ -1261,9 +1260,13 @@ describe("scoring phase end-to-end", () => {
     expect(samAnnounced.winnerPosterUrl).toMatch(/^\/static\/montages\//);
     expect(samAnnounced.peoplesChoicePosterUrl).toMatch(/^\/static\/montages\//);
 
-    // REVEAL → RESULTS via reveal:ack (REVEAL is manual-only: no timer is
-    // armed on pickWinner anymore, so there is nothing to clean up before
-    // srv.close()).
+    // LEGACY deploy-rescue: a pre-merge deploy could persist a row stuck in
+    // REVEAL (gm:pickWinner used to stop there). Force the row back into
+    // REVEAL the way such a deploy would have, rehydrate the hub (its live
+    // runtime cache still says RESULTS), then confirm the reveal:ack handler
+    // advances the row to RESULTS.
+    await repo.updateGame(gameId, { phase: "REVEAL" });
+    await hub.hydrateGame(gameId);
     const reveal = await emitAck<{ ok: boolean; phase?: string }>(gm, "reveal:ack", {});
     expect(reveal.ok).toBe(true);
     expect(reveal.phase).toBe("RESULTS");
@@ -1458,15 +1461,16 @@ describe("presenter scoring tallies (sync:full + scores:update)", () => {
     expect(snap.scoring?.cards.every((c) => typeof c.teamId === "string")).toBe(true);
 
     // Presenter picks the winner for team A → judging:winner accepted from
-    // the presenter role, phase advances to REVEAL, winnerAnnounced carries
-    // the winner team id. (The waitFor registers BEFORE the pick — the
-    // broadcast fires inside applyEvent, before the ack resolves.)
+    // the presenter role, phase advances to RESULTS (pickWinner no longer
+    // stops at REVEAL), winnerAnnounced carries the winner team id. (The
+    // waitFor registers BEFORE the pick — the broadcast fires inside
+    // applyEvent, before the ack resolves.)
     const announcedPromise = waitFor<{ winnerTeamId: string }>(presenter, "winnerAnnounced");
     const winnerAck = await emitAck<{ ok: boolean; phase?: string }>(presenter, "judging:winner", {
       teamId: teamAId,
     });
     expect(winnerAck.ok).toBe(true);
-    expect(winnerAck.phase).toBe("REVEAL");
+    expect(winnerAck.phase).toBe("RESULTS");
     const announced = await announcedPromise;
     expect(announced.winnerTeamId).toBe(teamAId);
 

@@ -109,7 +109,7 @@ describe("happy path: full round LOBBY → RESULTS → GREETINGS (round 2)", () 
     expect(emitOf(r.effects).payload).toMatchObject({ phase: PHASE.JUDGING, serverNow: expiry });
   });
 
-  it("JUDGING + gm:pickWinner → REVEAL", () => {
+  it("JUDGING + gm:pickWinner → RESULTS", () => {
     const r = transition(state, {
       type: "gm:pickWinner",
       teamId: "team-a",
@@ -119,15 +119,15 @@ describe("happy path: full round LOBBY → RESULTS → GREETINGS (round 2)", () 
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     state = r.state;
-    expect(state.phase).toBe(PHASE.REVEAL);
+    expect(state.phase).toBe(PHASE.RESULTS);
     expect(state.winnerTeamId).toBe("team-a");
     expect(state.peoplesChoiceTeamId).toBe("team-b");
     expect(effectTypes(r.effects)).toEqual(["announceWinner", "emit"]);
-    // REVEAL is manual-only: no timer is armed and phaseEndsAt is cleared —
-    // the GM advances to RESULTS via reveal:ack.
+    // The reveal is merged into the pick: no timer is armed and phaseEndsAt
+    // is cleared — RESULTS has no countdown.
     expect(state.phaseEndsAt).toBeUndefined();
     expect(emitOf(r.effects).payload).toMatchObject({
-      phase: PHASE.REVEAL,
+      phase: PHASE.RESULTS,
       serverNow: NOW,
     });
     // The announceWinner effect carries the picks for the hub to persist/broadcast.
@@ -135,13 +135,14 @@ describe("happy path: full round LOBBY → RESULTS → GREETINGS (round 2)", () 
     expect(winner).toMatchObject({ type: "announceWinner", teamId: "team-a", peoplesChoiceTeamId: "team-b" });
   });
 
-  it("REVEAL + reveal:ack → RESULTS", () => {
-    const r = transition(state, { type: "reveal:ack", now: NOW });
+  it("LEGACY: REVEAL + reveal:ack → RESULTS (pre-merge rows)", () => {
+    // REVEAL only exists for rows persisted by pre-merge deploys — the ack
+    // rescues them to RESULTS. Forge such a row directly.
+    const r = transition(mkState({ phase: PHASE.REVEAL }), { type: "reveal:ack", now: NOW });
     expect(r.ok).toBe(true);
     if (!r.ok) return;
-    state = r.state;
-    expect(state.phase).toBe(PHASE.RESULTS);
-    expect(state.phaseEndsAt).toBeUndefined();
+    expect(r.state.phase).toBe(PHASE.RESULTS);
+    expect(r.state.phaseEndsAt).toBeUndefined();
     expect(effectTypes(r.effects)).toEqual(["emit", "clearTimer"]);
   });
 
@@ -297,7 +298,7 @@ describe("gm:extendTimer — push the running BUILD/SCORING deadline out by 1 mi
     expect(r.reason).toBe("No timer is running for this phase.");
   });
 
-  it("wrong phase → rejected (REVEAL is manual-only; JUDGING has no timer)", () => {
+  it("wrong phase → rejected (legacy REVEAL / JUDGING have no timer)", () => {
     for (const phase of [PHASE.REVEAL, PHASE.JUDGING, PHASE.LOBBY, PHASE.RESULTS] as const) {
       const state = mkState({ phase });
       const r = transition(state, { type: "gm:extendTimer", now: NOW });

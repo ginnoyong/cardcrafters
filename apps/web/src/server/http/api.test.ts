@@ -848,8 +848,6 @@ describe("scoring card — 0-prompt team / round 2+ greeting fallback", () => {
     //    setTheme / approveGreetings / stopBuild (SCORING again).
     await srv.hub.applyEvent(body.gameId, { type: "gm:stopScoring", now: Date.now() });
     await srv.hub.applyEvent(body.gameId, { type: "gm:pickWinner", teamId: teamA.id, now: Date.now() });
-    const acked = await srv.hub.applyEvent(body.gameId, { type: "reveal:ack", now: Date.now() });
-    if (!acked.ok) throw new Error(`reveal:ack failed: ${acked.reason}`);
     await srv.hub.applyEvent(body.gameId, { type: "gm:newRound", now: Date.now() });
     await srv.hub.applyEvent(body.gameId, { type: "gm:setTheme", theme: "Greeting Fallback Round 2", now: Date.now() });
     await srv.hub.applyEvent(body.gameId, { type: "gm:approveGreetings", now: Date.now() });
@@ -903,12 +901,11 @@ describe("GET /api/games/:code/export/cards (all-cards zip export)", () => {
   }
 
   /** Drive a SCORING-phase game to RESULTS via hub events (same ladder the
-   *  ws integration tests use): stopScoring → pickWinner → reveal:ack. */
+   *  ws integration tests use): stopScoring → pickWinner (lands directly
+   *  in RESULTS). */
   async function driveToResults(gameId: string, winnerTeamId: string): Promise<void> {
     await srv.hub.applyEvent(gameId, { type: "gm:stopScoring", now: Date.now() });
     await srv.hub.applyEvent(gameId, { type: "gm:pickWinner", teamId: winnerTeamId, now: Date.now() });
-    const acked = await srv.hub.applyEvent(gameId, { type: "reveal:ack", now: Date.now() });
-    if (!acked.ok) throw new Error(`reveal:ack failed: ${acked.reason}`);
   }
 
   /** Seed a READY montage row + poster file for a team; returns the bytes. */
@@ -960,8 +957,6 @@ describe("GET /api/games/:code/export/cards (all-cards zip export)", () => {
     });
     const body = (await res.json()) as { gameId: string; code: string };
     await waitForGreetings(srv.repo, srv.hub, body.gameId, 2);
-    const teams = await srv.repo.listTeams(body.gameId);
-    const teamId = teams[0]!.id;
 
     const fetchZip = async (code: string) => fetch(base(`/api/games/${code}/export/cards`));
     const expectGuard = async (res2: Response, phase: string) => {
@@ -983,8 +978,12 @@ describe("GET /api/games/:code/export/cards (all-cards zip export)", () => {
     await srv.hub.applyEvent(body.gameId, { type: "gm:stopScoring", now: Date.now() });
     await expectGuard(await fetchZip(body.code), "JUDGING");
 
-    // REVEAL.
-    await srv.hub.applyEvent(body.gameId, { type: "gm:pickWinner", teamId, now: Date.now() });
+    // REVEAL (legacy deploy-rescue): rows stuck in REVEAL from pre-merge
+    // deploys must still be refused. gm:pickWinner now lands in RESULTS
+    // (exportable), so force the phase the way a pre-merge deploy would
+    // have persisted it and rehydrate the hub's cached runtime state.
+    await srv.repo.updateGame(body.gameId, { phase: "REVEAL" });
+    await srv.hub.hydrateGame(body.gameId);
     await expectGuard(await fetchZip(body.code), "REVEAL");
   });
 

@@ -383,7 +383,7 @@ describe("full game — 10 teams × 12 players (capacity cap) end to end", () =>
       }
 
       // -----------------------------------------------------------------
-      // PHASE CHAIN: JUDGING → REVEAL → RESULTS. Winner = team[0] (GM pick);
+      // PHASE CHAIN: JUDGING → RESULTS. Winner = team[0] (GM pick);
       // People's Choice = server-computed top-avg card = orderedCards[9]'s
       // team; standings sorted avg-desc (sortStandings).
       // -----------------------------------------------------------------
@@ -402,7 +402,7 @@ describe("full game — 10 teams × 12 players (capacity cap) end to end", () =>
         { teamId: teamIds[0] },
       );
       expect(pick.ok).toBe(true);
-      expect(pick.phase).toBe("REVEAL");
+      expect(pick.phase).toBe("RESULTS");
 
       const topCard = orderedCards[orderedCards.length - 1]!; // avg 10
       expect(pick.peoplesChoiceTeamId).toBe(topCard.teamId);
@@ -423,9 +423,11 @@ describe("full game — 10 teams × 12 players (capacity cap) end to end", () =>
         expect(entry.avg).toBe(scoreFor.get(entry.cardId));
       }
 
-      const reveal = await emitAck<{ ok: boolean; phase?: string }>(gm, "reveal:ack", {});
-      expect(reveal.ok).toBe(true);
-      expect(reveal.phase).toBe("RESULTS");
+      // LEGACY guard: reveal:ack is retired from the flow — the pick landed
+      // directly in RESULTS, so the ack is refused (only valid in REVEAL).
+      const reveal = await emitAck<{ ok: boolean; reason?: string; code?: string }>(gm, "reveal:ack", {});
+      expect(reveal.ok).toBe(false);
+      expect(reveal.reason ?? reveal.code ?? "").toContain("REVEAL");
 
       gm.close();
       for (const bot of bots) bot.sock.close();

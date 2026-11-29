@@ -17,7 +17,7 @@
  * `card_full` at 25 stops that bot; `too_many_inflight` retries) → GM drive:
  * gm:approveGreetings → wait item:ready targets → gm:stopBuild → SCORING →
  * every bot rates every non-own card via score:submit → gm:stopScoring →
- * JUDGING → judging:winner (first team) → REVEAL → reveal:ack → RESULTS.
+ * JUDGING → judging:winner (first team) → RESULTS.
  *
  * Mock vs live AI: against a MOCK-mode server the whole run is deterministic
  * and free. Against a LIVE server the bots spend REAL AI money on every
@@ -510,7 +510,7 @@ async function main() {
     log(`ratings done in ${((Date.now() - rateStart) / 1000).toFixed(1)}s (${summaries.ratings} submitted)`);
   }
 
-  // 9) JUDGING → REVEAL → RESULTS (drive mode only; otherwise the human GM
+  // 9) JUDGING → RESULTS (drive mode only; otherwise the human GM
   //    finishes the game and the bots' work is already done).
   if (OPTS.gmDrive) {
     const stopScoring = await emitAck(gm, "gm:stopScoring", {});
@@ -527,16 +527,12 @@ async function main() {
       });
     });
     const pick = await emitAck(gm, "judging:winner", { teamId: firstTeamId });
-    if (!pick.ok || pick.phase !== "REVEAL") fail(`judging:winner failed: ${JSON.stringify(pick)}`);
-    log("PHASE → REVEAL");
+    if (!pick.ok || pick.phase !== "RESULTS") fail(`judging:winner failed: ${JSON.stringify(pick)}`);
+    log("PHASE → RESULTS");
 
     const announced = await winnerPromise;
     summaries.standings = announced.standings ?? null;
     log(`winner team ${announced.winnerTeamId} (peoples choice: ${announced.peoplesChoiceTeamId ?? "n/a"})`);
-
-    const reveal = await emitAck(gm, "reveal:ack", {});
-    if (!reveal.ok || reveal.phase !== "RESULTS") fail(`reveal:ack failed: ${JSON.stringify(reveal)}`);
-    log("PHASE → RESULTS");
   }
 
   // 10) Tear down + summary.

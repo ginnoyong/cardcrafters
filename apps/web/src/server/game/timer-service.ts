@@ -110,10 +110,21 @@ export async function hydrateTimers(
 ): Promise<void> {
   const games: GameRow[] = await repo.listGames();
   for (const game of games) {
-    // REVEAL is manual-only (no legal timers) — skip arming for it so stale
-    // DB rows from a deploy that ran the old auto-expiry never fire an
-    // illegal timer:expired mid-REVEAL at boot.
-    if (game.phase === PHASE.REVEAL) continue;
+    // LEGACY deploy-rescue: REVEAL rows can only exist from a pre-merge
+    // deploy (gm:pickWinner now lands directly in RESULTS). Such a row has
+    // no legal timers and no forward path in the new flow, so auto-advance
+    // it to RESULTS via the legacy reveal:ack transition instead of
+    // skipping — otherwise the game would be stuck forever after boot.
+    if (game.phase === PHASE.REVEAL) {
+      try {
+        await hub.applyEvent(game.id, { type: "reveal:ack", now });
+      } catch {
+        // Illegal transition or transient repo failure — swallow per-game
+        // (same error pattern as timer:expired below) so one bad row can't
+        // block boot reconciliation for the rest.
+      }
+      continue;
+    }
     if (game.phaseEndsAt === null) continue;
     if (game.phaseEndsAt > now) {
       timers.arm(game.id, game.phase, game.phaseEndsAt);

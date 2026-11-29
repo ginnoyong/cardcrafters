@@ -326,7 +326,7 @@ describe("capacity + persistence", () => {
     const { game, teams } = await hub.createGame(DEFAULT_CARD_CONFIG, { teamCount: 2 });
     const winnerId = teams[1]!.id;
 
-    // Drive the full round: LOBBY→GREETINGS→BUILD→SCORING→JUDGING→REVEAL.
+    // Drive the full round: LOBBY→GREETINGS→BUILD→SCORING→JUDGING→RESULTS.
     const events = [
       { type: "gm:setTheme", theme: "Underwater bakery", now: NOW },
       { type: "gm:approveGreetings", now: NOW },
@@ -340,14 +340,14 @@ describe("capacity + persistence", () => {
       expect(last.ok).toBe(true);
     }
     if (!last?.ok) throw new Error("pickWinner should have succeeded");
-    expect(last.state.phase).toBe("REVEAL");
+    expect(last.state.phase).toBe("RESULTS");
     hub.shutdown(); // clear the armed BUILD/SCORING timers
 
     // A FRESH hub over the same repo restores the winner from WinnerPick rows.
     const revived = new GameHub(repo, fakeIo().io, { now: () => NOW });
     const state = await revived.hydrateGame(game.id);
     expect(state).not.toBeNull();
-    expect(state!.phase).toBe("REVEAL");
+    expect(state!.phase).toBe("RESULTS");
     expect(state!.winnerTeamId).toBe(winnerId);
     expect(state!.scoresLocked).toBe(true);
     revived.shutdown();
@@ -580,7 +580,7 @@ describe("buildStandings — zero-vote teams included", () => {
       value: 8,
     });
 
-    // Drive LOBBY → … → JUDGING → REVEAL (gm:pickWinner fires the
+    // Drive LOBBY → … → JUDGING → RESULTS (gm:pickWinner fires the
     // announceWinner effect → winnerAnnounced carries the standings).
     await hub.applyEvent(game.id, { type: "gm:setTheme", theme: "Space zoo", now: NOW });
     await hub.applyEvent(game.id, { type: "gm:approveGreetings", now: NOW });
@@ -592,12 +592,12 @@ describe("buildStandings — zero-vote teams included", () => {
       now: NOW,
     });
     expect(pick.ok).toBe(true);
-    // REVEAL is manual-only: pickWinner clears the deadline instead of arming
-    // a new timer — nothing is armed and the row has no phaseEndsAt.
+    // pickWinner lands directly in RESULTS: no timer is armed and the row
+    // has no phaseEndsAt.
     expect(hub.timers.isArmed(game.id)).toBe(false);
-    const revealRow = await repo.getGame(game.id);
-    expect(revealRow?.phase).toBe(PHASE.REVEAL);
-    expect(revealRow?.phaseEndsAt).toBeNull();
+    const resultsRow = await repo.getGame(game.id);
+    expect(resultsRow?.phase).toBe(PHASE.RESULTS);
+    expect(resultsRow?.phaseEndsAt).toBeNull();
     hub.shutdown();
 
     const announced = sent.find((s) => s.event === "winnerAnnounced");

@@ -1282,8 +1282,10 @@ export function registerSocketHandlers(
     });
 
     // ---------------------------------------------------------------------
-    // reveal:ack — GM OR presenter acknowledges the reveal → RESULTS (the
-    // only way out of REVEAL; it clears any armed timer).
+    // LEGACY deploy-rescue: reveal:ack — GM OR presenter acknowledges the
+    // reveal → RESULTS. New games never sit in REVEAL (gm:pickWinner lands
+    // directly in RESULTS); this handler only exists to rescue rows left in
+    // REVEAL by pre-merge deploys.
     // ---------------------------------------------------------------------
     socket.on("reveal:ack", async (raw: unknown, ack?: unknown) => {
       const identity = data.identity;

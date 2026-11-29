@@ -371,7 +371,6 @@ describe("buildSyncFull — greeting round-fallback (0-prompt team, round 2+)", 
       { type: "gm:stopBuild", now: 1_700_000_001_000 },
       { type: "gm:stopScoring", now: 1_700_000_002_000 },
       { type: "gm:pickWinner", teamId: s.teamId, now: 1_700_000_003_000 },
-      { type: "reveal:ack", now: 1_700_000_004_000 },
       { type: "gm:newRound", now: 1_700_000_005_000 },
       // Re-arm round 2 through the same ladder the GM console drives
       // (setTheme → approveGreetings → stopBuild) so the snapshot is taken

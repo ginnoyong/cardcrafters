@@ -761,10 +761,6 @@ function Console({ game }: { game: CreatedGame }) {
   // just before the preScoring hook runs) and cleared by `scoring:started`.
   const [polishing, setPolishing] = useState(false);
   const socketRef = useRef<ReturnType<typeof createGameSocket> | null>(null);
-  // REVEAL: "Show results" busy flag — blocks double-clicks while the
-  // gmAction ack is in flight (the phase change unmounts the button on
-  // success, but a second click before the ack could double-advance).
-  const [revealingResults, setRevealingResults] = useState(false);
   // BUILD/SCORING: "+1 min" timer-extension busy flag (same pattern).
   const [extendingTimer, setExtendingTimer] = useState(false);
 
@@ -1300,11 +1296,10 @@ function Console({ game }: { game: CreatedGame }) {
           the Pick winner button (judging:winner), sorted the same way
           (avg desc → count desc → label). */}
 
-      {/* REVEAL/RESULTS: the winner banner + People's Choice + the ranked
-          standings + the winning team's big card. At REVEAL a "Show results"
-          button below the banner advances to RESULTS manually (reveal:ack —
-          REVEAL is manual-only); the banner itself is inert in both phases.
-          No team boxes above — the stage is the screen. */}
+      {/* RESULTS: the winner banner + People's Choice + the ranked
+          standings + the winning team's big card. gm:pickWinner lands here
+          directly — no REVEAL stopover, no manual ack needed; the stage is
+          the screen. */}
       {resultsStage && snapshot?.winnerTeamId ? (
         <>
           <WinnerBanner
@@ -1314,26 +1309,6 @@ function Console({ game }: { game: CreatedGame }) {
             }
             testId="gm-winner-banner"
           />
-          {phase === PHASE.REVEAL ? (
-            <div className="cc-reveal-ack-wrap">
-              <button
-                type="button"
-                className="cc-btn cc-btn-primary"
-                data-testid="gm-reveal-ack"
-                disabled={revealingResults}
-                onClick={() => {
-                  if (revealingResults) return;
-                  setRevealingResults(true);
-                  void gmAction("reveal:ack", {}).finally(() => setRevealingResults(false));
-                }}
-              >
-                {revealingResults ? "Working…" : "Show results"}
-              </button>
-              <p className="cc-hint">
-                Done admiring the reveal? Show the full results to everyone.
-              </p>
-            </div>
-          ) : null}
           {peoplesChoiceLabel ? (
             <PeoplesChoiceBanner
               label={peoplesChoiceLabel}
@@ -1355,8 +1330,7 @@ function Console({ game }: { game: CreatedGame }) {
           {/* The winning team's AI-montage card — centered, 2× the standard
               hero width, with a light golden sparkle on the poster face;
               click/Enter/Space flips poster ⇄ sticker IN PLACE (no 3D modal
-              — the lightbox is gone). In REVEAL this card sits below the
-              Show-results button so the two clicks never nest. */}
+              — the lightbox is gone). */}
           {winnerTeam ? (
             <WinnerRevealCard
               team={winnerTeam}
@@ -1410,10 +1384,11 @@ function Console({ game }: { game: CreatedGame }) {
         </section>
       ) : null}
 
-      {/* RESULTS-only all-cards zip export (code-as-capability GET endpoint;
-          the route's RESULTS-only phase guard protects non-exportable
-          phases). */}
-      {phase === PHASE.RESULTS && snapshot?.winnerTeamId ? (
+      {/* All-cards zip export (code-as-capability GET endpoint; the route's
+          phase guard protects non-exportable phases). Shown as part of the
+          merged results stage — the export appears right after the winner is
+          picked. */}
+      {resultsStage && snapshot?.winnerTeamId ? (
         <section className="cc-start" data-testid="gm-export-cards">
           <a className="cc-btn cc-btn-primary cc-btn-start" href={`/api/games/${game.code}/export/cards`}>
             ⬇ Export all cards

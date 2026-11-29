@@ -9,7 +9,7 @@ Teams are identified only by letter — **Team A / Card A** — never by display
 1. **BUILD** — players join teams (QR / `/join/<token>`) and submit short prompts (≤ 6 words). Each accepted prompt is validated + moderated, then generated as a sticker. Staged inputs feed a continuous trailing-edge pipeline that generates each team's full-bleed **AI-montage poster** (`montage_prompt` → `montage_image`) live during the phase. If a poster fails, the deterministic composed sticker card renders as the fail-open fallback.
 2. **SCORING** — cards freeze. Players rate every other team's card 1–10 (live averages shown everywhere); the GM watches live tallies and advances to judging.
 3. **JUDGING** — the GM reviews the cards with their tallies and picks the winner (People's Choice is computed server-side from the rating aggregates).
-4. **REVEAL → RESULTS** — side-by-side winner presentation, standings, and a one-click export of every card as a zip.
+4. **JUDGING → RESULTS** — the GM's winner pick lands directly in the results phase: side-by-side winner presentation, standings, and a one-click export of every card as a zip.
 
 The GM console shows live team boxes in ascending Card A → Card N order in every phase; the presenter renders the same side-by-side card layout in all card-bearing stages.
 

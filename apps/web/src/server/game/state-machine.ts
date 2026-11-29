@@ -7,7 +7,11 @@
  * tests pin `now` explicitly and transitions are deterministic.
  *
  * Legal phase flow (per round):
- *   LOBBY → GREETINGS → BUILD → SCORING → JUDGING → REVEAL → RESULTS → GREETINGS (round+1)
+ *   LOBBY → GREETINGS → BUILD → SCORING → JUDGING → RESULTS → GREETINGS (round+1)
+ *
+ * REVEAL is retired as a flow phase: gm:pickWinner goes straight to RESULTS.
+ * The REVEAL phase value and the reveal:ack transition are kept only as a
+ * legacy deploy-rescue path (see below).
  */
 
 import {
@@ -198,16 +202,16 @@ export function transition(
     }
 
     // ---------------------------------------------------------------------
-    // JUDGING → REVEAL with the GM's picks. The winnerAnnounced socket emit
-    // is the hub's job; the machine only advances the phase. REVEAL is
-    // manual-only — no timer is armed; the GM advances via reveal:ack.
+    // JUDGING → RESULTS with the GM's picks. The winnerAnnounced socket emit
+    // is the hub's job; the machine only advances the phase. (Legacy
+    // pre-merge deploys landed in REVEAL first; reveal:ack rescues those.)
     // ---------------------------------------------------------------------
     case "gm:pickWinner": {
       if (state.phase !== PHASE.JUDGING) {
         return { ok: false, reason: `gm:pickWinner is only valid in JUDGING (current: ${state.phase})` };
       }
       const next = nextState(state, {
-        phase: PHASE.REVEAL,
+        phase: PHASE.RESULTS,
         phaseEndsAt: undefined,
         winnerTeamId: event.teamId,
         peoplesChoiceTeamId: event.peoplesChoiceTeamId,
@@ -225,7 +229,7 @@ export function transition(
         effects: [
           winnerEffect,
           phaseChangedEmit(state.gameId, {
-            phase: PHASE.REVEAL,
+            phase: PHASE.RESULTS,
             round: state.round,
             serverNow: event.now,
           }),
@@ -267,7 +271,10 @@ export function transition(
     }
 
     // ---------------------------------------------------------------------
-    // REVEAL → RESULTS (presenter or GM ack — the only way out of REVEAL).
+    // LEGACY deploy-rescue: REVEAL → RESULTS via presenter/GM ack. Pre-merge
+    // deploys could persist a row stuck in REVEAL; hydrateTimers and the ws
+    // reveal:ack handler use this transition to advance those to RESULTS.
+    // New games never enter REVEAL (gm:pickWinner lands in RESULTS).
     // ---------------------------------------------------------------------
     case "reveal:ack": {
       if (state.phase !== PHASE.REVEAL) {

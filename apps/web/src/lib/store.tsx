@@ -1578,15 +1578,17 @@ export function useGameStore(): GameStoreValue {
 /** Convenience hook: plain-language phase label (never internal jargon).
  *  LOBBY→"Waiting for players", GREETINGS→"Getting card text ready",
  *  BUILD→"Building the cards", SCORING→"Rate the cards",
- *  JUDGING→"Picking the winner", REVEAL→"The winner is…",
- *  RESULTS→"Results". Unknown phases fall back to a title-cased raw value. */
+ *  JUDGING→"Picking the winner", RESULTS→"Results".
+ *  REVEAL keeps its label only for legacy pre-merge rows; new games never
+ *  enter it (gm:pickWinner lands directly in RESULTS). Unknown phases fall
+ *  back to a title-cased raw value. */
 const PHASE_LABELS: Record<string, string> = {
   LOBBY: "Waiting for players",
   GREETINGS: "Getting card text ready",
   BUILD: "Building the cards",
   SCORING: "Rate the cards",
   JUDGING: "Picking the winner",
-  REVEAL: "The winner is…",
+  REVEAL: "Results",
   RESULTS: "Results",
 };
 
