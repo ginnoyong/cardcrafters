@@ -278,6 +278,36 @@ export const demoGmSchema = z
   .strict();
 export type DemoGmPayload = z.infer<typeof demoGmSchema>;
 
+/** Player submits a demo sticker prompt (server→server limit checks in the hub). */
+export const demoPromptSchema = z
+  .object({
+    demoId: z.string().min(1).max(64),
+    playerToken: z.string().min(1),
+    prompt: z.string().min(1).max(200),
+  })
+  .strict();
+export type DemoPromptPayload = z.infer<typeof demoPromptSchema>;
+
+/** One READY sticker on a demo card (join-ack entry + demo:sticker:ready body). */
+export const demoStickerSchema = z
+  .object({
+    itemId: z.string().min(1),
+    imageUrl: z.string().min(1),
+    width: z.number().positive(),
+    height: z.number().positive(),
+    placement: z
+      .object({
+        x: z.number(),
+        y: z.number(),
+        scale: z.number().positive(),
+        rotation: z.number(),
+      })
+      .strict(),
+    playerNumber: z.number().int().positive(),
+  })
+  .strict();
+export type DemoSticker = z.infer<typeof demoStickerSchema>;
+
 export const promptSubmitSchema = z
   .object({
     text: z.string().min(1).max(200),

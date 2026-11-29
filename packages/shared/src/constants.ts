@@ -26,6 +26,12 @@ export const MAX_DEMO_PLAYERS = 5;
 export const DEMO_TTL_MS = 4 * 60 * 60 * 1000;
 /** Maximum words per item prompt (see words.ts countWords for the counter). */
 export const MAX_PROMPT_WORDS = 6;
+/** Maximum stickers (ready + generating) on one demo player's card. */
+export const MAX_DEMO_STICKERS_PER_CARD = 5;
+/** Cooldown (ms) between a demo player's prompt submissions. */
+export const DEMO_COOLDOWN_MS = 5000;
+/** Maximum concurrently generating demo stickers per demo player. */
+export const DEMO_MAX_INFLIGHT = 2;
 
 // ---------------------------------------------------------------------------
 // GM-configurable runtime limits — these are the DEFAULTS the GM can override

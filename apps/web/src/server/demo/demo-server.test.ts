@@ -6,14 +6,20 @@
  */
 
 import { type AddressInfo } from "node:net";
+import { readdir, rm } from "node:fs/promises";
+import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { io as client } from "socket.io-client";
 import type { Socket as ClientSocket } from "socket.io-client";
 
+import { MAX_DEMO_STICKERS_PER_CARD, demoStickerSchema } from "@cardcrafters/shared";
+
 import { createAiRouter, type AiRouter } from "../ai/router";
 import { createServer, type CardCraftersServer } from "../../../server";
 import { MemoryRepo } from "../repo/memory-repo";
+import { DEFAULT_DEMO_STATIC_DIR, demoPlacementFor } from "./demo-image";
+import type { DemoItem } from "./demo-hub";
 
 let srv: CardCraftersServer;
 let port: number;
@@ -30,12 +36,31 @@ beforeEach(async () => {
   srv = await createServer({ repo, enableNext: false, ai });
   await new Promise<void>((resolve) => srv.httpServer.listen(0, "127.0.0.1", resolve));
   port = (srv.httpServer.address() as AddressInfo).port;
+  // Sticker tests write real PNGs into the gitignored runtime dir
+  // (apps/web/public/static/demo) — snapshot it so afterEach can delete
+  // exactly what the test created.
+  preExistingDemoFiles = new Set(await listDemoDir());
 });
 
 afterEach(async () => {
   for (const s of sockets.splice(0)) s.disconnect();
   await srv.close();
+  for (const f of await listDemoDir()) {
+    if (!preExistingDemoFiles.has(f)) await rm(path.join(demoDir, f), { force: true });
+  }
 });
+
+/** The gitignored runtime dir demo sticker PNGs are written to. */
+const demoDir = path.join(DEFAULT_DEMO_STATIC_DIR, "demo");
+let preExistingDemoFiles = new Set<string>();
+
+async function listDemoDir(): Promise<string[]> {
+  try {
+    return await readdir(demoDir);
+  } catch {
+    return []; // dir not created yet
+  }
+}
 
 function host(): string {
   return `http://127.0.0.1:${port}`;
@@ -376,5 +401,177 @@ describe("real game build phase ends all live demos", () => {
 
     expect(await endedPromise).toEqual({ demoId });
     expect(srv.demoHub.get(demoId)).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Demo stickers over the live /demo socket — full wiring through the REAL
+// mock AI router (mock moderation + mock item_image → real PNG written under
+// public/static/demo, served at /static/demo/*) and relayDemoStickerEvent.
+// ---------------------------------------------------------------------------
+
+describe("demo stickers over the live /demo socket (mock AI)", () => {
+  it("demo:prompt → ok ack with itemId, then demo:sticker:ready with a schema-valid payload", async () => {
+    const demoId = srv.demoHub.createDemo();
+    const player = connectDemo();
+    const joinAck = await emitAck<{ ok: boolean; playerToken?: string }>(player, "demo:join", { demoId });
+    expect(joinAck.ok).toBe(true);
+
+    const readyPromise = nextEvent<Record<string, unknown>>(player, "demo:sticker:ready");
+    const ack = await emitAck<{ ok: boolean; itemId?: string; error?: string; code?: string }>(
+      player,
+      "demo:prompt",
+      { demoId, playerToken: joinAck.playerToken, prompt: "a happy llama" },
+    );
+    expect(ack.ok).toBe(true);
+    expect(ack.itemId).toMatch(/^[0-9a-f]{16}$/);
+
+    const payload = await readyPromise;
+    const parsed = demoStickerSchema.safeParse(payload);
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) throw new Error("ready payload failed demoStickerSchema");
+    expect(parsed.data.itemId).toBe(ack.itemId);
+    expect(parsed.data.imageUrl).toMatch(/^\/static\/demo\/[0-9a-f]{16}\.png$/);
+    expect(parsed.data.width).toBeGreaterThan(0);
+    expect(parsed.data.height).toBeGreaterThan(0);
+    expect(parsed.data.playerNumber).toBe(1);
+    // Deterministic slot: first ready sticker for player 1 → slot 0 (scale
+    // derives from THIS sticker's actual width — F1).
+    expect(parsed.data.placement).toEqual(demoPlacementFor(0, parsed.data.width));
+    expect(parsed.data.placement.scale).toBeGreaterThan(0);
+  }, 10_000);
+
+  it("card_full: after 5 READY items on the player's card, the next prompt acks card_full", async () => {
+    const demoId = srv.demoHub.createDemo();
+    const player = connectDemo();
+    const joinAck = await emitAck<{ ok: boolean; playerToken?: string }>(player, "demo:join", { demoId });
+    expect(joinAck.ok).toBe(true);
+
+    // Seed the room's items with 5 READY stickers for this player (the same
+    // shape the hub's own ready path stores — see DemoItem).
+    const room = srv.demoHub.get(demoId)!;
+    for (let i = 0; i < MAX_DEMO_STICKERS_PER_CARD; i++) {
+      const item: DemoItem = {
+        itemId: `seed${i}`,
+        playerNumber: 1,
+        prompt: `seeded sticker ${i}`,
+        status: "ready",
+        imageUrl: `/static/demo/seed${i}.png`,
+        width: 256,
+        height: 256,
+        placement: demoPlacementFor(i, 256), // seeded 256 px sources
+      };
+      room.items.set(item.itemId, item);
+    }
+
+    const ack = await emitAck<{ ok: boolean; error?: string; code?: string }>(
+      player,
+      "demo:prompt",
+      { demoId, playerToken: joinAck.playerToken, prompt: "one more please" },
+    );
+    expect(ack.ok).toBe(false);
+    expect(ack.code).toBe("card_full");
+    expect(ack.error).toBe("The card is full (5 items).");
+  });
+
+  it("moderation: the mock's 'unsafe test' sentinel → ack code moderation, nothing generated", async () => {
+    const demoId = srv.demoHub.createDemo();
+    const player = connectDemo();
+    const joinAck = await emitAck<{ ok: boolean; playerToken?: string }>(player, "demo:join", { demoId });
+    expect(joinAck.ok).toBe(true);
+
+    const ack = await emitAck<{ ok: boolean; error?: string; code?: string }>(
+      player,
+      "demo:prompt",
+      { demoId, playerToken: joinAck.playerToken, prompt: "unsafe test llama" },
+    );
+    expect(ack.ok).toBe(false);
+    expect(ack.code).toBe("moderation");
+    expect(ack.error).toContain("rephrasing it kindly");
+    // Moderation is fail-closed BEFORE item creation — the card stays empty.
+    expect(srv.demoHub.get(demoId)!.items.size).toBe(0);
+  });
+
+  it("F6: demo:prompt from a socket that never joined → forbidden (identity is the session, not the payload)", async () => {
+    const demoId = srv.demoHub.createDemo();
+    const joiner = connectDemo();
+    const joinAck = await emitAck<{ ok: boolean; playerToken?: string }>(joiner, "demo:join", { demoId });
+    expect(joinAck.ok).toBe(true);
+
+    // A foreign socket replaying a leaked token must be rejected.
+    const impostor = connectDemo();
+    const ack = await emitAck<{ ok: boolean; error?: string; code?: string }>(impostor, "demo:prompt", {
+      demoId,
+      playerToken: joinAck.playerToken,
+      prompt: "a happy llama",
+    });
+    expect(ack.ok).toBe(false);
+    expect(ack.code).toBe("forbidden");
+    expect(ack.error).toBe("Join the demo first.");
+    // Nothing was created for the token.
+    expect(srv.demoHub.get(demoId)!.items.size).toBe(0);
+
+    // And the joined socket still works (slot order: 0) while the impostor's
+    // rejection left no cooldown anchor behind.
+    const okAck = await emitAck<{ ok: boolean; itemId?: string }>(joiner, "demo:prompt", {
+      demoId,
+      playerToken: joinAck.playerToken,
+      prompt: "a happy llama",
+    });
+    expect(okAck.ok).toBe(true);
+  }, 10_000);
+
+  it("rejoin: disconnect + fresh socket with the same token → join ack carries the ready sticker", async () => {
+    const demoId = srv.demoHub.createDemo();
+    const first = connectDemo();
+    const joinAck = await emitAck<{ ok: boolean; playerToken?: string }>(first, "demo:join", { demoId });
+    expect(joinAck.ok).toBe(true);
+
+    const readyPromise = nextEvent<{ itemId: string; imageUrl: string }>(first, "demo:sticker:ready");
+    const ack = await emitAck<{ ok: boolean; itemId?: string }>(
+      first,
+      "demo:prompt",
+      { demoId, playerToken: joinAck.playerToken, prompt: "a happy llama" },
+    );
+    expect(ack.ok).toBe(true);
+    const ready = await readyPromise;
+
+    // Simulate a page refresh: the socket drops (grace window holds the slot),
+    // then a FRESH socket rejoins with the same playerToken.
+    first.disconnect();
+    await new Promise((r) => setTimeout(r, 50));
+    const rejoiner = connectDemo();
+    const reAck = await emitAck<{ ok: boolean; stickers?: Array<Record<string, unknown>> }>(rejoiner, "demo:join", {
+      demoId,
+      playerToken: joinAck.playerToken,
+    });
+    expect(reAck.ok).toBe(true);
+    expect(reAck.stickers).toHaveLength(1);
+    expect(reAck.stickers![0]).toMatchObject({
+      itemId: ready.itemId,
+      imageUrl: ready.imageUrl,
+      playerNumber: 1,
+    });
+  }, 10_000);
+
+  it("demo:end → the next demo:prompt acks unknown_demo", async () => {
+    const demoId = srv.demoHub.createDemo();
+    const player = connectDemo();
+    const joinAck = await emitAck<{ ok: boolean; playerToken?: string }>(player, "demo:join", { demoId });
+    expect(joinAck.ok).toBe(true);
+
+    const gm = connectDemo();
+    await emitAck(gm, "demo:gm", { demoId });
+    const endAck = await emitAck<{ ok: boolean }>(gm, "demo:end", { demoId });
+    expect(endAck).toEqual({ ok: true });
+
+    const ack = await emitAck<{ ok: boolean; error?: string; code?: string }>(
+      player,
+      "demo:prompt",
+      { demoId, playerToken: joinAck.playerToken, prompt: "a happy llama" },
+    );
+    expect(ack.ok).toBe(false);
+    expect(ack.code).toBe("unknown_demo");
+    expect(ack.error).toBe("This demo no longer exists");
   });
 });

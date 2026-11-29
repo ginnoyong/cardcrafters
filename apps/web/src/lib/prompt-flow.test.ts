@@ -80,6 +80,18 @@ describe("mapSubmitError — every failure code", () => {
     expect(mapSubmitError({ ok: false })).toBeTruthy();
   });
 
+  it("F4: demo acks (no code) pass their friendly error through VERBATIM", () => {
+    // The demo client strips the ack's code before delivering to PromptBar,
+    // so mapSubmitError hits the default branch — the demo's own copy (not
+    // the real game's GAME-context rewrites) must be shown unchanged.
+    expect(mapSubmitError({ ok: false, error: "Easy! Wait 5s before the next one." })).toBe(
+      "Easy! Wait 5s before the next one.",
+    );
+    expect(mapSubmitError({ ok: false, error: "The card is full (5 items)." })).toBe(
+      "The card is full (5 items).",
+    );
+  });
+
   it("card_full / too_many_inflight interpolate the SERVER's limits (m5)", () => {
     expect(mapSubmitError({ ok: false, code: "card_full", maxItems: 10 })).toContain("10");
     expect(mapSubmitError({ ok: false, code: "too_many_inflight", maxInflight: 5 })).toContain("5");

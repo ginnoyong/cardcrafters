@@ -55,7 +55,11 @@ import type { Repository } from "./src/server/repo/repository";
 import { PrismaRepo } from "./src/server/repo/prisma-repo";
 import { registerSocketHandlers } from "./src/server/ws/server";
 import { DemoHub } from "./src/server/demo/demo-hub";
-import { broadcastDemoState, registerDemoHandlers } from "./src/server/demo/demo-server";
+import {
+  broadcastDemoState,
+  registerDemoHandlers,
+  relayDemoStickerEvent,
+} from "./src/server/demo/demo-server";
 import { DEFAULT_ITEMS_DIR } from "./src/server/flows/item-image";
 import { DEFAULT_MONTAGE_DIR } from "./src/server/flows/montage-accumulator";
 import { createReadStream, promises as fsp } from "node:fs";
@@ -384,11 +388,26 @@ export async function createServer(opts: CreateServerOptions = {}): Promise<Card
   // The onPlayersChanged hook pushes a fresh demo:state when a slot frees
   // WITHOUT a socket-layer broadcast (disconnect-grace expiry, TTL prune) —
   // otherwise the GM's live joined-count would go stale.
+  // The onStickerEvent hook relays demo:sticker:ready / :failed to the room.
   // Built BEFORE registerSocketHandlers so the gm:approveGreetings handler
   // can end every live demo when the real game's build phase starts
   // (endAllDemos via opts.demoHub). Safe: `io` exists here already.
-  const demoHub = new DemoHub(ai, (demoId) => {
-    if (demoHub.get(demoId)) broadcastDemoState(io, demoId, demoHub);
+  const demoHub = new DemoHub(ai, {
+    staticDir: STATIC_ROOT,
+    onPlayersChanged: (demoId) => {
+      if (demoHub.get(demoId)) {
+        // Room still alive (grace-expiry slot freed) → fresh demo:state.
+        broadcastDemoState(io, demoId, demoHub);
+      } else {
+        // Room already gone (TTL prune) → the players' live card is a zombie:
+        // tell the room it has ended (hub's pruneRooms fires this hook only
+        // when the pruned room still had players).
+        io.of("/demo").to(`demo:${demoId}`).emit("demo:ended", { demoId });
+      }
+    },
+    onStickerEvent: (demoId, event, payload) => {
+      relayDemoStickerEvent(io, demoHub, demoId, event, payload);
+    },
   });
   demoHubRef.demoHub = demoHub;
   registerDemoHandlers(io, demoHub);

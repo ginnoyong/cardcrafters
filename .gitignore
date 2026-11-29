@@ -24,3 +24,6 @@ npm-debug.log*
 
 # runtime-generated montage posters (per-game artifacts, never commit)
 apps/web/public/static/montages/
+
+# runtime-generated demo stickers (per-demo artifacts, never commit)
+apps/web/public/static/demo/

@@ -5,23 +5,32 @@
  * schemas; every client→server call is acked `{ ok, ... }` in the same style
  * as ws/server.ts.
  *
- * Events (client→server): demo:gm, demo:join, demo:leave, demo:end
+ * Events (client→server): demo:gm, demo:join, demo:leave, demo:end, demo:prompt
  * Events (server→client): demo:state { demoId, joined, capacity },
- *                         demo:ended { demoId }
+ *                         demo:ended { demoId },
+ *                         demo:sticker:ready { itemId, imageUrl, width, height,
+ *                                              placement, playerNumber },
+ *                         demo:sticker:failed { demoId, itemId, playerNumber }
  */
 
 import type { Server, Socket } from "socket.io";
 
 import {
+  DEMO_MAX_INFLIGHT,
   MAX_DEMO_PLAYERS,
+  MAX_DEMO_STICKERS_PER_CARD,
+  MAX_PROMPT_WORDS,
   demoGmSchema,
   demoJoinSchema,
   demoLeaveSchema,
+  demoPromptSchema,
+  demoStickerSchema,
+  type DemoSticker,
 } from "@cardcrafters/shared";
 
 import { GM_COOKIE_NAME, isGmAuthEnabled, isValidGmCookieValue } from "../auth/gm-auth";
 import { parseCookies } from "../ws/auth";
-import type { DemoHub } from "./demo-hub";
+import type { DemoHub, DemoSubmitResult, DemoStickerEvent } from "./demo-hub";
 
 /** Per-socket demo state (socket.data is untyped `any` in socket.io). */
 interface DemoSocketData {
@@ -67,6 +76,47 @@ export function broadcastDemoState(io: Server, demoId: string, hub: DemoHub): vo
       joined: hub.count(demoId),
       capacity: MAX_DEMO_PLAYERS,
     });
+}
+
+/**
+ * Friendly failure copy for a failed demo:prompt submission — mirrors the
+ * real pipeline's player-facing strings (see prompt-pipeline / hub codes).
+ */
+function demoPromptErrorMessage(res: Extract<DemoSubmitResult, { ok: false }>): string {
+  switch (res.code) {
+    case "unknown_demo":
+      return "This demo no longer exists";
+    case "validation":
+      return `That's over ${MAX_PROMPT_WORDS} words — trim it down a little.`;
+    case "card_full":
+      return `The card is full (${MAX_DEMO_STICKERS_PER_CARD} items).`;
+    case "too_many_inflight":
+      return `Wait for your current items to finish (${DEMO_MAX_INFLIGHT} at most).`;
+    case "cooldown":
+      return `Easy! Wait ${Math.ceil(res.retryMs / 1000)}s before the next one.`;
+    case "moderation":
+      return (
+        "That prompt can't go on the card — try rephrasing it kindly." +
+        (res.error ? ` (${res.error})` : "")
+      );
+  }
+}
+
+/**
+ * Relay one hub sticker-lifecycle event to the /demo room. Defensive: the
+ * room must still exist, and the READY payload must match the shared demo
+ * sticker schema (safeParse — a mismatch is skipped, never emitted).
+ */
+export function relayDemoStickerEvent(
+  io: Server,
+  hub: DemoHub,
+  demoId: string,
+  event: DemoStickerEvent,
+  payload: unknown,
+): void {
+  if (!hub.get(demoId)) return; // ended / TTL-pruned → drop
+  if (event === "demo:sticker:ready" && !demoStickerSchema.safeParse(payload).success) return;
+  io.of("/demo").to(`demo:${demoId}`).emit(event, payload);
 }
 
 /**
@@ -138,8 +188,37 @@ export function registerDemoHandlers(io: Server, hub: DemoHub): void {
         playerNumber: result.playerNumber,
         greeting: result.greeting,
         capacity: result.capacity,
+        // Rejoin recovery: this player's READY stickers so far.
+        stickers: hub.stickerListFor(demoId, result.playerToken),
       });
       broadcastState(demoId);
+    });
+
+    // -- Player submits a sticker prompt ------------------------------------------
+    socket.on("demo:prompt", async (raw: unknown, ack?: unknown) => {
+      const parsed = demoPromptSchema.safeParse(raw);
+      if (!parsed.success) {
+        ackFail(ack, "bad_payload", "Invalid demo:prompt payload");
+        return;
+      }
+      const { demoId, playerToken, prompt } = parsed.data;
+      // Identity hardening (F6): the payload's demo/player pair must match the
+      // session this socket established at demo:join — a foreign (or
+      // not-joined) socket may never submit under someone else's token.
+      if (data.demoId !== demoId || data.playerToken !== playerToken) {
+        ackFail(ack, "forbidden", "Join the demo first.");
+        return;
+      }
+      const result = await hub.submitPrompt(demoId, playerToken, prompt);
+      if (!result.ok) {
+        ackFail(ack, result.code, demoPromptErrorMessage(result));
+        return;
+      }
+      // Kick off image generation WITHOUT blocking the ack — the outcome
+      // arrives as demo:sticker:ready / demo:sticker:failed via onStickerEvent
+      // (wired in server.ts → relayDemoStickerEvent).
+      hub.generateSticker(demoId, result.itemId);
+      ackOk(ack, { itemId: result.itemId });
     });
 
     // -- Player leaves ------------------------------------------------------------
