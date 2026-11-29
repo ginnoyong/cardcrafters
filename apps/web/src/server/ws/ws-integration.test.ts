@@ -1213,13 +1213,24 @@ describe("scoring phase end-to-end", () => {
     expect(snap.myScores[cardB]).toBe(7);
 
     // JUDGING: GM picks team A as winner (People's Choice resolves to the
-    // only scored team, B). winnerAnnounced carries the public standings.
+    // only scored team, B). winnerAnnounced carries the public standings —
+    // and BOTH banner posters (winner A + People's Choice B are READY
+    // montages, so the player banners render the cards without a refresh).
+    // Alex is ON the winning team; sam (team B, non-winning) asserts the
+    // same payload from the other side of the game room.
     const winnerPromise = waitFor<{
       winnerTeamId?: string;
       label?: string | null;
       standings?: Array<{ teamId: string; label: string; cardId: string; avg: number; count: number }>;
       peoplesChoiceTeamId?: string;
+      winnerPosterUrl?: string | null;
+      peoplesChoicePosterUrl?: string | null;
     }>(alex, "winnerAnnounced");
+    const samWinnerPromise = waitFor<{
+      winnerTeamId?: string;
+      winnerPosterUrl?: string | null;
+      peoplesChoicePosterUrl?: string | null;
+    }>(sam, "winnerAnnounced");
     const pick = await emitAck<{ ok: boolean; phase?: string; peoplesChoiceTeamId?: string | null }>(
       gm,
       "judging:winner",
@@ -1240,6 +1251,15 @@ describe("scoring phase end-to-end", () => {
       { teamId: teamCId, label: "C", cardId: cardCId, avg: 0, count: 0 },
     ]);
     expect(announced.peoplesChoiceTeamId).toBe(teamBId);
+    // Both banners' posters ride the broadcast: team A (winner) and team B
+    // (People's Choice) both finished READY, so each URL is the persisted
+    // /static poster path. The NON-WINNING player's copy carries them too.
+    expect(announced.winnerPosterUrl).toMatch(/^\/static\/montages\//);
+    expect(announced.peoplesChoicePosterUrl).toMatch(/^\/static\/montages\//);
+    const samAnnounced = await samWinnerPromise;
+    expect(samAnnounced.winnerTeamId).toBe(teamAId);
+    expect(samAnnounced.winnerPosterUrl).toMatch(/^\/static\/montages\//);
+    expect(samAnnounced.peoplesChoicePosterUrl).toMatch(/^\/static\/montages\//);
 
     // REVEAL → RESULTS via reveal:ack (REVEAL is manual-only: no timer is
     // armed on pickWinner anymore, so there is nothing to clean up before

@@ -1168,12 +1168,46 @@ export function storeReducer(state: GameSnapshot | null, action: StoreAction): G
       const peoplesChoiceTeamId = action.payload.peoplesChoiceTeamId;
       const standings = parseStandings(action.payload.standings);
       if (typeof winnerTeamId !== "string" || standings === null) return state;
-      return {
+      // Banner posters ride along when the winner (and the People's Choice)
+      // montage is READY server-side — the REVEAL/RESULTS banners then show
+      // the card WITHOUT waiting for a refresh. A null/absent/empty URL
+      // leaves the team's previous montage state untouched (idempotent with
+      // later montage:updated events and with normalizeSnapshot refresh
+      // values, which would only overwrite with the same READY state).
+      const winnerPosterUrl =
+        typeof action.payload.winnerPosterUrl === "string" && action.payload.winnerPosterUrl !== ""
+          ? action.payload.winnerPosterUrl
+          : null;
+      const peoplesChoicePosterUrl =
+        typeof action.payload.peoplesChoicePosterUrl === "string" &&
+        action.payload.peoplesChoicePosterUrl !== ""
+          ? action.payload.peoplesChoicePosterUrl
+          : null;
+      let next: GameSnapshot = {
         ...base,
         winnerTeamId,
         peoplesChoiceTeamId: typeof peoplesChoiceTeamId === "string" ? peoplesChoiceTeamId : null,
         standings,
       };
+      if (winnerPosterUrl) {
+        next = withTeam(next, winnerTeamId, (team) => ({
+          ...team,
+          montageStatus: "ready",
+          montageImageUrl: winnerPosterUrl,
+        }));
+      }
+      if (
+        peoplesChoicePosterUrl &&
+        typeof peoplesChoiceTeamId === "string" &&
+        peoplesChoiceTeamId !== winnerTeamId
+      ) {
+        next = withTeam(next, peoplesChoiceTeamId, (team) => ({
+          ...team,
+          montageStatus: "ready",
+          montageImageUrl: peoplesChoicePosterUrl,
+        }));
+      }
+      return next;
     }
     case "myScoreSubmitted": {
       const base = state;

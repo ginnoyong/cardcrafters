@@ -462,6 +462,20 @@ export class GameHub {
         // and map every scored team to its ANONYMOUS card (avg/count only —
         // the teamId stays server-side in the mapping below).
         const standings = await this.buildStandings(gameId, state.round, teams);
+        // Banner posters (winner + People's Choice): resolved at payload time
+        // so the REVEAL/RESULTS banners show the cards WITHOUT a refresh
+        // (the snapshot-based path only covers reconnect/refresh). Mirrors
+        // buildSyncFull's montage conditions server-side: ONLY a READY
+        // montage with an imageUrl counts — fallback/generating/staged (or an
+        // unset pick) ride null so the client renders the plain text banner.
+        const posterUrlOf = async (teamId: string): Promise<string | null> => {
+          const montage = await this.repo.getMontageState(teamId, state.round);
+          return montage?.status === "READY" && montage.imageUrl ? montage.imageUrl : null;
+        };
+        const winnerPosterUrl = await posterUrlOf(effect.teamId);
+        const peoplesChoicePosterUrl = effect.peoplesChoiceTeamId
+          ? await posterUrlOf(effect.peoplesChoiceTeamId)
+          : null;
         this.emitToRooms(
           gameId,
           state.round,
@@ -471,6 +485,8 @@ export class GameHub {
             label: winner?.label ?? null,
             standings,
             ...(effect.peoplesChoiceTeamId ? { peoplesChoiceTeamId: effect.peoplesChoiceTeamId } : {}),
+            winnerPosterUrl,
+            peoplesChoicePosterUrl,
             revealToken: randomUUID(),
           },
           [gameRoom(gameId)],

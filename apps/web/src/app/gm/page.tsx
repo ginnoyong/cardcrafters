@@ -1307,7 +1307,13 @@ function Console({ game }: { game: CreatedGame }) {
           No team boxes above — the stage is the screen. */}
       {resultsStage && snapshot?.winnerTeamId ? (
         <>
-          <WinnerBanner label={winnerLabel || "…"} testId="gm-winner-banner" />
+          <WinnerBanner
+            label={winnerLabel || "…"}
+            posterUrl={
+              snapshot?.teams.find((t) => t.id === snapshot?.winnerTeamId)?.montageImageUrl ?? null
+            }
+            testId="gm-winner-banner"
+          />
           {phase === PHASE.REVEAL ? (
             <div className="cc-reveal-ack-wrap">
               <button
@@ -1329,7 +1335,14 @@ function Console({ game }: { game: CreatedGame }) {
             </div>
           ) : null}
           {peoplesChoiceLabel ? (
-            <PeoplesChoiceBanner label={peoplesChoiceLabel} testId="gm-peoples-choice" />
+            <PeoplesChoiceBanner
+              label={peoplesChoiceLabel}
+              posterUrl={
+                snapshot?.teams.find((t) => t.id === snapshot?.peoplesChoiceTeamId)
+                  ?.montageImageUrl ?? null
+              }
+              testId="gm-peoples-choice"
+            />
           ) : null}
           {/* Standings sit right after the banners, BEFORE the big winning
               card (banner → People's Choice → standings → winner card). */}

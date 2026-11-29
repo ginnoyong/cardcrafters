@@ -891,6 +891,64 @@ describe("storeReducer — montageError lifecycle", () => {
 });
 
 // ---------------------------------------------------------------------------
+// winnerAnnounced carries the banner posters (winnerPosterUrl /
+// peoplesChoicePosterUrl) so the REVEAL/RESULTS banners render the card
+// WITHOUT a refresh — the reducer seeds the READY montage state onto the
+// teams. Absent/null URLs leave the previous montage state untouched.
+// ---------------------------------------------------------------------------
+describe("storeReducer — winnerAnnounced banner posters", () => {
+  it("seeds montageStatus/montageImageUrl for the winner + People's Choice teams", () => {
+    // Teams WITHOUT any pre-existing montage state (baseSnapshot teams carry
+    // no montage section).
+    let s: GameSnapshot | null = normalizeSyncFull(baseSnapshot(), {}, PLAYER_ME);
+    s = storeReducer(s, {
+      type: "winnerAnnounced",
+      payload: envelope({
+        winnerTeamId: TEAM_A,
+        label: "A",
+        peoplesChoiceTeamId: TEAM_B,
+        standings: [{ teamId: TEAM_A, label: "A", cardId: "card-a", avg: 8, count: 1 }],
+        winnerPosterUrl: "/static/montages/winner.png",
+        peoplesChoicePosterUrl: "/static/montages/pc.png",
+      }),
+    });
+    expect(s!.winnerTeamId).toBe(TEAM_A);
+    expect(s!.peoplesChoiceTeamId).toBe(TEAM_B);
+    expect(s!.teams[0]!.montageStatus).toBe("ready");
+    expect(s!.teams[0]!.montageImageUrl).toBe("/static/montages/winner.png");
+    expect(s!.teams[1]!.montageStatus).toBe("ready");
+    expect(s!.teams[1]!.montageImageUrl).toBe("/static/montages/pc.png");
+  });
+
+  it("absent/null posterUrls leave the previous montage state untouched", () => {
+    // Seed a READY montage on team A first (as a montage:updated would have).
+    let s: GameSnapshot | null = normalizeSyncFull(baseSnapshot(), {}, PLAYER_ME);
+    s = storeReducer(s, {
+      type: "montageUpdated",
+      payload: envelope({
+        teamId: TEAM_A,
+        status: "ready",
+        imageUrl: "/static/montages/live.png",
+      }),
+    });
+    // winnerAnnounced WITHOUT the poster fields (older server build) —
+    // team A's READY state must survive, team B stays montage-less.
+    s = storeReducer(s, {
+      type: "winnerAnnounced",
+      payload: envelope({
+        winnerTeamId: TEAM_B,
+        label: "B",
+        standings: [{ teamId: TEAM_B, label: "B", cardId: "card-b", avg: 8, count: 1 }],
+      }),
+    });
+    expect(s!.teams[0]!.montageStatus).toBe("ready");
+    expect(s!.teams[0]!.montageImageUrl).toBe("/static/montages/live.png");
+    expect(s!.teams[1]!.montageStatus).toBeNull();
+    expect(s!.teams[1]!.montageImageUrl).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // BUG: the activity feed was wiped by EVERY sync:full (refresh / reconnect
 // resync) because normalizeSnapshot reset it to [] — the feed went EMPTY in
 // late phases (SCORING/JUDGING/REVEAL) whenever a player's socket resynced or

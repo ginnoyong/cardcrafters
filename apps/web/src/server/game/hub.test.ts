@@ -674,4 +674,91 @@ describe("buildStandings — zero-vote teams included", () => {
     expect(standings[1]).toMatchObject({ avg: 0, count: 0 });
     expect(standings[2]).toMatchObject({ avg: 0, count: 0 });
   });
+
+  // Banner posters ride winnerAnnounced so the REVEAL/RESULTS banners render
+  // the card WITHOUT a refresh — only READY montages with an imageUrl count.
+  it("winnerAnnounced carries winnerPosterUrl/peoplesChoicePosterUrl when READY, null when absent", async () => {
+    const { repo, hub, sent } = makeHub();
+    const { game, teams } = await hub.createGame(DEFAULT_CARD_CONFIG, { teamCount: 3 });
+    const [teamA, teamB, teamC] = teams;
+
+    const voter = await repo.createPlayer({
+      gameId: game.id,
+      teamId: teamA!.id,
+      nickname: "Voter",
+      sessionToken: `st-${game.id}-v`,
+    });
+    await repo.upsertScore({
+      gameId: game.id,
+      round: 1,
+      voterPlayerId: voter.id,
+      voterTeamId: teamA!.id,
+      targetTeamId: teamB!.id,
+      value: 8,
+    });
+
+    // Seed the winner's montage READY and the People's Choice team's READY —
+    // team C stays montage-less (its posterUrl must be irrelevant anyway).
+    await repo.upsertMontageState(teamA!.id, 1, {
+      patch: { status: "READY", imageUrl: "/static/montages/winner.png" },
+    });
+    await repo.upsertMontageState(teamB!.id, 1, {
+      patch: { status: "READY", imageUrl: "/static/montages/pc.png" },
+    });
+
+    await hub.applyEvent(game.id, { type: "gm:setTheme", theme: "Space zoo", now: NOW });
+    await hub.applyEvent(game.id, { type: "gm:approveGreetings", now: NOW });
+    await hub.applyEvent(game.id, { type: "gm:stopBuild", now: NOW });
+    await hub.applyEvent(game.id, { type: "gm:stopScoring", now: NOW });
+    // Winner = team A (READY poster), People's Choice = team B (READY poster).
+    const pick = await hub.applyEvent(game.id, {
+      type: "gm:pickWinner",
+      teamId: teamA!.id,
+      peoplesChoiceTeamId: teamB!.id,
+      now: NOW,
+    });
+    expect(pick.ok).toBe(true);
+    hub.shutdown();
+
+    const announced = sent.find((s) => s.event === "winnerAnnounced");
+    expect(announced).toBeDefined();
+    expect(announced!.payload.winnerPosterUrl).toBe("/static/montages/winner.png");
+    expect(announced!.payload.peoplesChoicePosterUrl).toBe("/static/montages/pc.png");
+  });
+
+  it("winnerAnnounced posterUrls are null when no montage state exists", async () => {
+    const { repo, hub, sent } = makeHub();
+    const { game, teams } = await hub.createGame(DEFAULT_CARD_CONFIG, { teamCount: 2 });
+    const [teamA, teamB] = teams;
+
+    const voter = await repo.createPlayer({
+      gameId: game.id,
+      teamId: teamA!.id,
+      nickname: "Voter",
+      sessionToken: `st-${game.id}-v`,
+    });
+    await repo.upsertScore({
+      gameId: game.id,
+      round: 1,
+      voterPlayerId: voter.id,
+      voterTeamId: teamA!.id,
+      targetTeamId: teamB!.id,
+      value: 8,
+    });
+
+    // Non-READY status + no imageUrl → null either way.
+    await repo.upsertMontageState(teamA!.id, 1, { patch: { status: "GENERATING" } });
+
+    await hub.applyEvent(game.id, { type: "gm:setTheme", theme: "Space zoo", now: NOW });
+    await hub.applyEvent(game.id, { type: "gm:approveGreetings", now: NOW });
+    await hub.applyEvent(game.id, { type: "gm:stopBuild", now: NOW });
+    await hub.applyEvent(game.id, { type: "gm:stopScoring", now: NOW });
+    const pick = await hub.applyEvent(game.id, { type: "gm:pickWinner", teamId: teamA!.id, now: NOW });
+    expect(pick.ok).toBe(true);
+    hub.shutdown();
+
+    const announced = sent.find((s) => s.event === "winnerAnnounced");
+    expect(announced!.payload.winnerPosterUrl).toBeNull();
+    expect(announced!.payload.peoplesChoicePosterUrl).toBeNull();
+  });
 });

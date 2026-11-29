@@ -451,6 +451,11 @@ export const winnerAnnouncedSchema = z
     winnerTeamId: z.string().min(1),
     label: z.string().min(1),
     peoplesChoiceTeamId: z.string().min(1).optional(),
+    // Banner posters (winner + People's Choice): READY-montage imageUrl when
+    // the poster landed, null otherwise (no pick / not READY) — the client
+    // renders the plain text-only banner for null.
+    winnerPosterUrl: z.string().min(1).nullable().optional(),
+    peoplesChoicePosterUrl: z.string().min(1).nullable().optional(),
   })
   .passthrough();
 export type WinnerAnnouncedEvent = z.infer<typeof winnerAnnouncedSchema>;
