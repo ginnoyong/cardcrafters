@@ -39,6 +39,7 @@ The illustration must:
   patterned backdrop.
 - Compose for a TALL PORTRAIT card (3:4 aspect): arrange the artwork for a
   vertical page, not a wide landscape frame.
+- Keep the entire main subject fully inside the frame: never crop the subject at any image edge, and leave clear headroom above it.
 - Render the greeting text AS PART OF THE ARTWORK, in the lower third of the
   image, styled as an elegant hand-lettered greeting treatment: integrated
   into the scene, clearly legible, and harmonizing with the palette and mood.

@@ -510,6 +510,19 @@ async function runGenPass(
     const { imageBase64, imageMime } = imageRes;
     const rawBytes = Buffer.from(imageBase64, "base64");
 
+    // Source dims for the post-pipeline dimension log below (safe read —
+    // never throw: on failure the dims stay undefined and the log reports
+    // "unknown").
+    let srcW: number | undefined;
+    let srcH: number | undefined;
+    try {
+      const srcMeta = await sharp(rawBytes).metadata();
+      srcW = srcMeta.width;
+      srcH = srcMeta.height;
+    } catch {
+      // leave undefined → logged as "unknown"
+    }
+
     // POSTER GRADING — BOTH modes run the style-derived grading pass so real
     // and mock posters carry the same color cast/vignette treatment (the
     // greeting itself now arrives INSIDE the artwork: the montage_prompt
@@ -577,6 +590,24 @@ async function runGenPass(
         err instanceof Error ? (err.stack ?? err.message) : err,
       );
     }
+
+    // Dimension diagnostics: compare the ORIGINAL model bytes against the
+    // FINAL persisted bytes. One safe log line, never a throw — if either
+    // metadata read failed, the dims are reported as "unknown".
+    let finalW: number | undefined;
+    let finalH: number | undefined;
+    try {
+      const finalMeta = await sharp(posterBytes).metadata();
+      finalW = finalMeta.width;
+      finalH = finalMeta.height;
+    } catch {
+      // leave undefined → logged as "unknown"
+    }
+    console.log(
+      `[montage-accumulator] game ${gameId} team ${teamId} round ${round} poster dims: ` +
+        `${srcW ?? "unknown"}x${srcH ?? "unknown"} → ${finalW ?? "unknown"}x${finalH ?? "unknown"} ` +
+        `(${posterBytes !== rawBytes ? "cropped" : "native aspect, no crop"})`,
+    );
 
     // (d) Persist image bytes — the SAME storage pattern as item-image.ts:
     // PNG under the public/static storage root, subdir per game/team,

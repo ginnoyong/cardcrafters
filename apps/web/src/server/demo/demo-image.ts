@@ -181,7 +181,21 @@ export async function generateDemoPoster(
   if (!res.imageBase64) throw new Error("provider returned no image data");
   // Deliberately the wide `Buffer` (ArrayBufferLike) — gradePoster's /
   // normalizePosterToCardRatio's sharp/canvas outputs are Buffer<ArrayBufferLike>.
-  let bytes: Buffer = Buffer.from(res.imageBase64, "base64");
+  const rawBytes: Buffer = Buffer.from(res.imageBase64, "base64");
+  let bytes: Buffer = rawBytes;
+
+  // Source dims for the post-pipeline dimension log below (safe read —
+  // never throw: on failure the dims stay undefined and the log reports
+  // "unknown").
+  let srcW: number | undefined;
+  let srcH: number | undefined;
+  try {
+    const srcMeta = await sharp(rawBytes).metadata();
+    srcW = srcMeta.width;
+    srcH = srcMeta.height;
+  } catch {
+    // leave undefined → logged as "unknown"
+  }
 
   // (c) POSTER GRADING — degraded-but-ready: on ANY grading failure the RAW
   //     poster bytes continue through the pipeline (an ungraded poster beats
@@ -201,6 +215,24 @@ export async function generateDemoPoster(
   //     up; nothing has been written yet).
   const normalized = await normalizePosterToCardRatio(bytes, 3, 4);
   if (normalized) bytes = normalized;
+
+  // Dimension diagnostics: compare the ORIGINAL model bytes against the
+  // FINAL persisted bytes. One safe log line, never a throw — if the final
+  // metadata read failed, the dims are reported as "unknown".
+  let finalW: number | undefined;
+  let finalH: number | undefined;
+  try {
+    const finalMeta = await sharp(bytes).metadata();
+    finalW = finalMeta.width;
+    finalH = finalMeta.height;
+  } catch {
+    // leave undefined → logged as "unknown"
+  }
+  console.log(
+    `[demo-image] poster dims: ${srcW ?? "unknown"}x${srcH ?? "unknown"} → ` +
+      `${finalW ?? "unknown"}x${finalH ?? "unknown"} ` +
+      `(${bytes !== rawBytes ? "cropped" : "native aspect, no crop"})`,
+  );
 
   // Filename guard (belt-and-braces like generateDemoSticker): the name is
   // interpolated into the storage path — never trust it blindly. Unlike the
