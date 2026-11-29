@@ -72,7 +72,15 @@ export function createBullMqImageQueue(
     async close(): Promise<void> {
       await worker.close();
       await queue.close();
-      connection.disconnect();
+      // Graceful redis shutdown: quit() drains pending command replies before
+      // closing, unlike disconnect() which force-kills the socket and leaves
+      // in-flight commands rejecting as unhandled rejections.
+      try {
+        await connection.quit();
+      } catch {
+        // Already closed or in a bad state — fall back to a force kill.
+        connection.disconnect();
+      }
     },
   };
 }

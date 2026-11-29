@@ -98,8 +98,20 @@ export function StandingsList({
   );
 }
 
+/** Unify card identity on "Team {label}" — the single display convention
+ *  for a scoring card's identity everywhere in the game (judge boxes,
+ *  rating panel, presenter stage, summaries). Strips an optional leading
+ *  "Card " or "Team " prefix from the wire label and returns "Team {letter}"
+ *  (uppercase, same letter rule as presenter-client's label match);
+ *  anything that doesn't match the pattern is passed through untouched
+ *  (e.g. a fallback string like "a card", or a multi-letter label). */
+export function cardDisplayLabel(label: string): string {
+  const m = /^(?:Card\s+|Team\s+)([A-Za-z])$/.exec(label.trim());
+  return m ? `Team ${m[1]!.toUpperCase()}` : label;
+}
+
 /** Resolve a team's display label from the snapshot's teams list —
- *  always the anonymous label form ("Team A"), never the real team name
+ *  always the label form ("Team A"), never the real team name
  *  (real names are server/GM-only; every public surface renders labels). */
 export function teamLabel(
   teams: Array<{ id: string; label: string }>,

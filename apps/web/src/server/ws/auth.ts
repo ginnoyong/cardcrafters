@@ -22,6 +22,7 @@
 import type { Socket } from "socket.io";
 
 import type { Repository } from "../repo/repository";
+import { GM_COOKIE_NAME, isValidGmCookieValue } from "../auth/gm-auth";
 import type { WsIdentity } from "./rooms";
 
 export interface HandshakeAuth {
@@ -39,6 +40,10 @@ export interface SocketData {
   roleHint: "player" | "gm" | "presenter";
   /** Game code supplied by GM/presenter clients at handshake. */
   gameCode: string | null;
+  /** True iff the handshake carried a valid cc_gm_auth cookie (GM password
+   *  login). Consulted at `join` for GM-role sockets when password auth is
+   *  enabled; presenters/players are unaffected. */
+  gmAuthed: boolean;
   /** Set once the socket has successfully completed the `join` event. */
   identity?: WsIdentity;
 }
@@ -84,6 +89,10 @@ export function socketAuthMiddleware(_repo: Repository) {
     data.gameCode = asString(auth.gameCode);
     data.roleHint =
       auth.role === "gm" || auth.role === "presenter" ? auth.role : "player";
+    // GM password login state from the cc_gm_auth cookie (call-time env
+    // read; unset GM_PASSWORD ⇒ isValidGmCookieValue still runs but the
+    // join-time gate checks isGmAuthEnabled first).
+    data.gmAuthed = isValidGmCookieValue(cookies[GM_COOKIE_NAME] ?? "");
     next();
   };
 }

@@ -144,29 +144,3 @@ export default function PromptBar({ onSubmitted, onSubmitStart, wiring, disabled
     </form>
   );
 }
-
-/** Imperative ack bridge kept for direct unit-testing of the ack mapping. */
-export interface PromptBarHandle {
-  /** Resolve a pending submit with the server's ack. */
-  onAckResult(ack: PromptSubmitAck): void;
-}
-
-/** Build a handle bound to React state setters (used by tests). */
-export function createPromptBarHandle(
-  setBusy: (busy: boolean) => void,
-  setError: (msg: string | null) => void,
-  clearText: () => void,
-  onSubmitted: (itemId: string) => void,
-): PromptBarHandle {
-  return {
-    onAckResult(ack) {
-      setBusy(false);
-      if (ack.ok && typeof ack.itemId === "string") {
-        clearText();
-        onSubmitted(ack.itemId);
-      } else {
-        setError(mapSubmitError(ack));
-      }
-    },
-  };
-}

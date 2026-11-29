@@ -39,16 +39,57 @@ import { Server as SocketServer } from "socket.io";
 import { createAiRouter, type AiRouter } from "./src/server/ai/router";
 import { GameHub } from "./src/server/game/hub";
 import { hydrateTimers } from "./src/server/game/timer-service";
-import { handleApiRequest } from "./src/server/http/api";
+import { handleApiRequest, readJsonBody, sendJson } from "./src/server/http/api";
+import {
+  GM_COOKIE_NAME,
+  gmCookieClearHeader,
+  gmCookieHeader,
+  gmPasswordMatches,
+  isGmAuthEnabled,
+  isValidGmCookieValue,
+  issueGmCookieValue,
+} from "./src/server/auth/gm-auth";
+import { parseCookies } from "./src/server/ws/auth";
 import { MemoryRepo } from "./src/server/repo/memory-repo";
 import type { Repository } from "./src/server/repo/repository";
 import { PrismaRepo } from "./src/server/repo/prisma-repo";
 import { registerSocketHandlers } from "./src/server/ws/server";
+import { DemoHub } from "./src/server/demo/demo-hub";
+import { broadcastDemoState, registerDemoHandlers } from "./src/server/demo/demo-server";
 import { DEFAULT_ITEMS_DIR } from "./src/server/flows/item-image";
 import { DEFAULT_MONTAGE_DIR } from "./src/server/flows/montage-accumulator";
 import { createReadStream, promises as fsp } from "node:fs";
 
 const here = path.dirname(fileURLToPath(import.meta.url)); // apps/web
+
+// --- GM login rate limiting (in-memory, per process; no dependency) ---------
+/** Failed-login timestamps per client IP. */
+const gmLoginFailures = new Map<string, number[]>();
+const GM_LOGIN_WINDOW_MS = 5 * 60_000;
+const GM_LOGIN_MAX_FAILURES = 5;
+const GM_LOGIN_MAX_TRACKED_IPS = 1000;
+
+/**
+ * True while the IP is still allowed to attempt a login. Prunes stale
+ * entries on access and clears the whole map when it grows unbounded
+ * (pathological traffic — correct enough for a brute-force damper).
+ */
+function gmLoginAllowed(ip: string): boolean {
+  const now = Date.now();
+  const attempts = (gmLoginFailures.get(ip) ?? []).filter((t) => now - t < GM_LOGIN_WINDOW_MS);
+  if (attempts.length === 0) gmLoginFailures.delete(ip);
+  else gmLoginFailures.set(ip, attempts);
+  if (gmLoginFailures.size > GM_LOGIN_MAX_TRACKED_IPS) gmLoginFailures.clear();
+  return attempts.length < GM_LOGIN_MAX_FAILURES;
+}
+
+/** Record one failed login for the IP (pruning stale entries as it goes). */
+function gmLoginRecordFailure(ip: string): void {
+  const now = Date.now();
+  const attempts = (gmLoginFailures.get(ip) ?? []).filter((t) => now - t < GM_LOGIN_WINDOW_MS);
+  attempts.push(now);
+  gmLoginFailures.set(ip, attempts);
+}
 
 export interface CreateServerOptions {
   /** Repository override (tests inject a MemoryRepo). Defaults by env. */
@@ -68,6 +109,8 @@ export interface CardCraftersServer {
   repo: Repository;
   /** AI router (mock mode by default) — greeting generation + gm:regenGreeting. */
   ai: AiRouter;
+  /** In-memory demo rooms (Steps 9-12) — no repo / no GameHub, never persisted. */
+  demoHub: DemoHub;
   /** Stops Socket.IO + http server and disconnects the owned Prisma client. */
   close(): Promise<void>;
 }
@@ -123,6 +166,7 @@ export async function createServer(opts: CreateServerOptions = {}): Promise<Card
   const hubRef: { hub: GameHub | null } = { hub: null };
   const aiRef: { ai: AiRouter | null } = { ai: null };
   const ioRef: { io: SocketServer | null } = { io: null };
+  const demoHubRef: { demoHub: DemoHub | null } = { demoHub: null };
 
   /**
    * Runtime-generated image files (stickers + montage posters) are written
@@ -206,6 +250,13 @@ export async function createServer(opts: CreateServerOptions = {}): Promise<Card
 
   const httpServer = http.createServer((req, res) => {
     const url = req.url ?? "/";
+    const pathname = url.slice(0, url.indexOf("?") === -1 ? undefined : url.indexOf("?"));
+    // GM auth state (per request, call-time env reads): a valid cc_gm_auth
+    // cookie marks the request GM-authed. Unset GM_PASSWORD ⇒ disabled and
+    // every gate below is inert.
+    const gmAuthed = isValidGmCookieValue(
+      parseCookies(req.headers.cookie ?? "")[GM_COOKIE_NAME] ?? "",
+    );
     if (url === "/api/health" || url.startsWith("/api/health?")) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
@@ -218,21 +269,102 @@ export async function createServer(opts: CreateServerOptions = {}): Promise<Card
         }));
       return;
     }
+    // GM password login/logout (raw-http, before Next). The password is
+    // NEVER logged — failures ack with a generic error only.
+    // GM_PASSWORD unset/empty ⇒ disabled: login acks { ok, disabled: true }
+    // and the page/API/WS gates are inert everywhere else.
+    if (req.method === "POST" && (pathname === "/api/gm/login")) {
+      void (async () => {
+        if (!isGmAuthEnabled()) {
+          sendJson(res, 200, { ok: true, disabled: true });
+          return;
+        }
+        // Brute-force damper: 5 failed logins per IP within 5 minutes → 429
+        // (only failures count; the password check does not even run).
+        const ip = req.socket.remoteAddress ?? "unknown";
+        if (!gmLoginAllowed(ip)) {
+          sendJson(res, 429, { ok: false, error: "too_many_attempts" });
+          return;
+        }
+        let body: unknown;
+        try {
+          body = await readJsonBody(req);
+        } catch {
+          sendJson(res, 400, { ok: false, error: "invalid JSON body" });
+          return;
+        }
+        const password =
+          body && typeof body === "object" ? (body as { password?: unknown }).password : undefined;
+        if (!gmPasswordMatches(password)) {
+          gmLoginRecordFailure(ip);
+          sendJson(res, 401, { ok: false, error: "wrong_password" });
+          return;
+        }
+        // Secure flag on https (Railway terminates TLS and sets x-forwarded-proto).
+        const isHttps =
+          req.headers["x-forwarded-proto"] === "https" || ("encrypted" in req.socket && req.socket.encrypted === true);
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "set-cookie": gmCookieHeader(issueGmCookieValue(), isHttps),
+        });
+        res.end(JSON.stringify({ ok: true }));
+      })();
+      return;
+    }
+    if (req.method === "POST" && (pathname === "/api/gm/logout")) {
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "set-cookie": gmCookieClearHeader(),
+      });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
     // Tiny JSON API (game create/summary) — handled BEFORE Next so the GM
     // console can create games even while Next is still compiling.
-    if (url.startsWith("/api/games")) {
+    if (pathname === "/api/games" || pathname.startsWith("/api/games/")) {
       if (!hubRef.hub || !aiRef.ai || !ioRef.io) {
         res.writeHead(503, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: false, error: "starting_up" }));
         return;
       }
-      void handleApiRequest(req, res, hubRef.hub, repo, aiRef.ai, ioRef.io).then((consumed) => {
+      void handleApiRequest(req, res, hubRef.hub, repo, aiRef.ai, ioRef.io, {
+        gmAuthed,
+      }).then((consumed) => {
         if (!consumed) fallthrough(req, res);
       });
       return;
     }
     if (url === "/static" || url.startsWith("/static/")) {
       serveStatic(req, res, url.slice(0, url.indexOf("?") === -1 ? undefined : url.indexOf("?")));
+      return;
+    }
+    // Demo mode: a GM creates an in-memory demo room. Gate: when GM password
+    // auth is enabled, only a GM-authed request may create demos (the demo
+    // itself stays public — players join via the returned /demo/{id} URL).
+    if (req.method === "POST" && pathname === "/api/demo") {
+      if (isGmAuthEnabled() && !gmAuthed) {
+        sendJson(res, 401, { ok: false, error: "gm_login_required" });
+        return;
+      }
+      if (!demoHubRef.demoHub) {
+        sendJson(res, 503, { ok: false, error: "starting_up" });
+        return;
+      }
+      const demoId = demoHubRef.demoHub.createDemo();
+      sendJson(res, 201, { ok: true, demoId, url: `/demo/${demoId}` });
+      return;
+    }
+    // GM page gate: when password auth is enabled, /gm pages (but NOT
+    // /gm/login) require a valid cc_gm_auth cookie — everyone else is
+    // redirected to the login page with a `next` round-trip. /join/*,
+    // /present/* and /api/* are untouched (player routes must stay public).
+    if (
+      isGmAuthEnabled() &&
+      !gmAuthed &&
+      (pathname === "/gm" || (pathname.startsWith("/gm/") && !pathname.startsWith("/gm/login")))
+    ) {
+      res.writeHead(302, { location: `/gm/login?next=${encodeURIComponent(req.url ?? "/")}` });
+      res.end();
       return;
     }
     fallthrough(req, res);
@@ -251,6 +383,18 @@ export async function createServer(opts: CreateServerOptions = {}): Promise<Card
   // queue worker down on server close.
   const ws = registerSocketHandlers(io, hub, repo, ai);
 
+  // Demo rooms (in-memory, fully separate from the game): dedicated /demo
+  // socket namespace + demo hub sharing the same AI router (its greeting
+  // call passes NO gameId, deliberately bypassing the per-game budget).
+  // The onPlayersChanged hook pushes a fresh demo:state when a slot frees
+  // WITHOUT a socket-layer broadcast (disconnect-grace expiry, TTL prune) —
+  // otherwise the GM's live joined-count would go stale.
+  const demoHub = new DemoHub(ai, (demoId) => {
+    if (demoHub.get(demoId)) broadcastDemoState(io, demoId, demoHub);
+  });
+  demoHubRef.demoHub = demoHub;
+  registerDemoHandlers(io, demoHub);
+
   // Boot reconciliation: re-arm future phase timers / fire expired ones.
   await hydrateTimers(hub.timers, hub, repo);
 
@@ -268,7 +412,10 @@ export async function createServer(opts: CreateServerOptions = {}): Promise<Card
     hub,
     repo,
     ai,
+    demoHub,
     async close() {
+      // Kill demo sockets first — they belong to the /demo namespace only.
+      io.of("/demo").disconnectSockets(true);
       hub.shutdown();
       await ws.close();
       await new Promise<void>((resolve) => io.close(() => resolve()));

@@ -180,11 +180,12 @@ export function parseCritique(raw: unknown): ClientCritique | null {
 }
 
 /** One card in the round's scoring order ("Card A"…).
- *  `teamName` is GM/SERVER-ONLY — players and the presenter get label identity
- *  only (cardId + "Card A"-style label, never teamName/teamId). The optional
- *  field survives parsing purely as GM-copy tolerance; player/presenter UI
- *  must render labels, never teamName. `teamId` is present ONLY on GM
- *  snapshots during SCORING (the card↔team mapping is server/GM-side);
+ *  Card identity is OPEN — the cards were built openly in front of the room —
+ *  so player/presenter UI renders the team identity ("Team A", via
+ *  cardDisplayLabel on the wire label). `teamName` remains GM/SERVER-ONLY:
+ *  real team names never reach player/presenter UI (the optional field
+ *  survives parsing purely as GM-copy tolerance). `teamId` is present ONLY
+ *  on GM snapshots during SCORING (the card↔team mapping is server/GM-side);
  *  presenter copies gain teamId from JUDGING onward (the judge card needs it
  *  for the tally lookup). */
 export interface ClientScoringCard {

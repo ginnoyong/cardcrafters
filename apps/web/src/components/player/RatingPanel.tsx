@@ -4,16 +4,18 @@
  * RatingPanel — the player's SCORING surface.
  *
  * Binding decisions (see phase spec):
- *  - ONE card at a time, browsed with prev/next ("Card B · 2 / 3"); cards
- *    carry LABEL identity only ("Card A"…) — real team names are GM-only and
- *    never reach the player UI; the teamId mapping stays server-side;
+ *  - ONE card at a time, browsed with prev/next ("Team B · 2 / 3"); the
+ *    cards were built openly in front of the room, so card identity is
+ *    OPEN: every surface renders the team identity ("Team A" — via
+ *    cardDisplayLabel) — real team names stay GM-only and never reach
+ *    the player UI; the teamId mapping stays server-side;
  *  - the player's OWN team's card is skipped entirely (own-card guard) —
  *    it never appears in the rateable list;
  *  - each card shows its LIVE anonymous average + vote count (scores:update);
  *  - poster-first preview: the card image defaults to the team's AI poster
  *    (variant=poster) and can be flipped to the sticker card;
  *  - TEN large buttons, 1–10;
- *  - a tap shows a brief confirm ("Rate Card B: 7?") — confirming submits the
+ *  - a tap shows a brief confirm ("Rate Team B: 7?") — confirming submits the
  *    rating as FINAL (no undo, no re-rating) and auto-advances to the next
  *    unrated card;
  *  - when every rateable card has been rated: "All rated — waiting for the
@@ -28,6 +30,7 @@ import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import { DEFAULT_CARD_RATIO_H, DEFAULT_CARD_RATIO_W } from "@cardcrafters/shared";
 
 import type { ClientScoring, ClientScoreTally, ClientScoringCard } from "@/lib/store";
+import { cardDisplayLabel } from "@/components/Standings";
 import { EMPTY_CARD_FINISHED } from "@/lib/empty-card-note";
 import { friendlyScoreError } from "@/lib/socket";
 import CardBack from "../CardBack";
@@ -166,7 +169,7 @@ export default function RatingPanel({
         </p>
         {ownCard ? (
           <p className="cc-hint">
-            Your own team's card ({ownCard.label}) can't be rated by you.
+            Your own team's card ({cardDisplayLabel(ownCard.label)}) can't be rated by you.
           </p>
         ) : null}
       </section>
@@ -175,8 +178,9 @@ export default function RatingPanel({
 
   if (!card) return null;
 
-  // Label identity — real team names are GM-only, never rendered to players.
-  const cardName = card.label;
+  // Label identity — unified "Team {label}" display convention: real team
+  // names are GM-only, never rendered to players.
+  const cardName = cardDisplayLabel(card.label);
   // Face treatment: empty cards (0 renderable READY stickers, no READY
   // poster) render the client-side empty treatment on BOTH flip faces;
   // everything else keeps the server artwork path unchanged.

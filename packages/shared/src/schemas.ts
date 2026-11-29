@@ -248,6 +248,36 @@ export const joinSchema = z
   .strict();
 export type JoinPayload = z.infer<typeof joinSchema>;
 
+// ---------------------------------------------------------------------------
+// Demo mode payloads (in-memory demo rooms — server/demo/demo-hub.ts)
+// ---------------------------------------------------------------------------
+
+/** Join (or rejoin) a demo room: playerToken is present on the rejoin path. */
+export const demoJoinSchema = z
+  .object({
+    demoId: z.string().min(1).max(64),
+    playerToken: z.string().min(1).optional(),
+  })
+  .strict();
+export type DemoJoinPayload = z.infer<typeof demoJoinSchema>;
+
+/** Leave a demo room (token required — identifies the player). */
+export const demoLeaveSchema = z
+  .object({
+    demoId: z.string().min(1).max(64),
+    playerToken: z.string().min(1),
+  })
+  .strict();
+export type DemoLeavePayload = z.infer<typeof demoLeaveSchema>;
+
+/** GM-scoped demo payloads (subscribe / end) — id only. */
+export const demoGmSchema = z
+  .object({
+    demoId: z.string().min(1).max(64),
+  })
+  .strict();
+export type DemoGmPayload = z.infer<typeof demoGmSchema>;
+
 export const promptSubmitSchema = z
   .object({
     text: z.string().min(1).max(200),

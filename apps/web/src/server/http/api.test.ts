@@ -172,6 +172,46 @@ describe("POST /api/games (greetings flow)", () => {
   });
 });
 
+describe("GET /api/games/join-info (pre-join team label)", () => {
+  /** Create a game via the API and return its teams (label + joinToken). */
+  async function createGameWithTeams(teamCount: number) {
+    const res = await fetch(base("/api/games"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ teamCount, theme: "Join info" }),
+    });
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { teams: Array<{ label: string; joinToken: string }> };
+    return body.teams;
+  }
+
+  it("valid joinToken → 200 with ONLY the bare team label", async () => {
+    const teams = await createGameWithTeams(3);
+    const team = teams[1]!;
+    const res = await fetch(base(`/api/games/join-info?token=${encodeURIComponent(team.joinToken)}`));
+    expect(res.status).toBe(200);
+    // Exact shape: the label letter is the ONLY payload (the token is a
+    // capability — no team id, no game code, no player list).
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body).toEqual({ ok: true, teamLabel: team.label });
+  });
+
+  it("bogus token → 404 unknown_join_token", async () => {
+    const res = await fetch(base("/api/games/join-info?token=not-a-real-token"));
+    expect(res.status).toBe(404);
+    const body = (await res.json()) as { ok: boolean; error: string };
+    expect(body.ok).toBe(false);
+    expect(body.error).toBe("unknown_join_token");
+  });
+
+  it("missing token param → 400", async () => {
+    const res = await fetch(base("/api/games/join-info"));
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { ok: boolean; error: string };
+    expect(body.ok).toBe(false);
+  });
+});
+
 describe("POST /api/games — phase timer config", () => {
   /** Read the stored CardConfig for a freshly created game. */
   async function storedConfig(code: string): Promise<Record<string, unknown>> {

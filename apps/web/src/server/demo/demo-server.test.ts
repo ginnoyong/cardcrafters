@@ -1,0 +1,324 @@
+/**
+ * Demo socket integration tests — in-process `createServer` factory on an
+ * ephemeral port (memory repo, mock AI), real Socket.IO server + the /demo
+ * namespace, driven by socket.io-client. Exercises the full wiring:
+ * registerDemoHandlers on the live server (boot pattern from api.test.ts).
+ */
+
+import { type AddressInfo } from "node:net";
+
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { io as client } from "socket.io-client";
+import type { Socket as ClientSocket } from "socket.io-client";
+
+import { createAiRouter, type AiRouter } from "../ai/router";
+import { createServer, type CardCraftersServer } from "../../../server";
+import { MemoryRepo } from "../repo/memory-repo";
+
+let srv: CardCraftersServer;
+let port: number;
+const sockets: ClientSocket[] = [];
+
+beforeEach(async () => {
+  delete process.env.REDIS_URL;
+  delete process.env.GM_PASSWORD;
+  const repo = new MemoryRepo();
+  const ai: AiRouter = await createAiRouter({
+    repo,
+    env: { AI_MODE: "mock", NODE_ENV: "test" } as unknown as NodeJS.ProcessEnv,
+  });
+  srv = await createServer({ repo, enableNext: false, ai });
+  await new Promise<void>((resolve) => srv.httpServer.listen(0, "127.0.0.1", resolve));
+  port = (srv.httpServer.address() as AddressInfo).port;
+});
+
+afterEach(async () => {
+  for (const s of sockets.splice(0)) s.disconnect();
+  await srv.close();
+});
+
+function host(): string {
+  return `http://127.0.0.1:${port}`;
+}
+
+function connectDemo(cookie?: string): ClientSocket {
+  const socket = client(`${host()}/demo`, {
+    path: "/socket.io",
+    transports: ["websocket"],
+    ...(cookie ? { extraHeaders: { cookie } } : {}),
+  });
+  sockets.push(socket);
+  return socket;
+}
+
+/** Await the next event (with payload) on a socket. */
+function nextEvent<T = Record<string, unknown>>(socket: ClientSocket, event: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`timeout waiting for "${event}"`)), 5000);
+    socket.once(event, (payload: T) => {
+      clearTimeout(t);
+      resolve(payload);
+    });
+  });
+}
+
+/** Emit a client→server event and await its ack. */
+function emitAck<T = Record<string, unknown>>(
+  socket: ClientSocket,
+  event: string,
+  payload: unknown,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`timeout waiting for ack of "${event}"`)), 5000);
+    socket.emit(event, payload, (res: T) => {
+      clearTimeout(t);
+      resolve(res);
+    });
+  });
+}
+
+describe("demo socket handlers (/demo namespace)", () => {
+  it("with GM auth enabled, a cookie-less socket cannot claim the gm role or end the demo; a cookie-bearing socket can", async () => {
+    process.env.GM_PASSWORD = "test-pw";
+    try {
+      // Obtain a valid GM cookie via the HTTP login route.
+      const login = await fetch(`${host()}/api/gm/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "test-pw" }),
+      });
+      expect(login.status).toBe(200);
+      const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+
+      const demoId = srv.demoHub.createDemo();
+
+      // A cookie-less socket (e.g. a demo player) must NOT be able to claim gm.
+      const impostor = connectDemo();
+      const gmAck = await emitAck<{ ok: boolean; code?: string; error?: string }>(impostor, "demo:gm", { demoId });
+      expect(gmAck.ok).toBe(false);
+      expect(gmAck.code).toBe("forbidden");
+
+      // …and therefore cannot end the demo either.
+      const endAck = await emitAck<{ ok: boolean; code?: string }>(impostor, "demo:end", { demoId });
+      expect(endAck.ok).toBe(false);
+      expect(srv.demoHub.get(demoId)).toBeDefined(); // demo survived
+
+      // Players can still join normally.
+      const joinAck = await emitAck<{ ok: boolean; playerToken?: string }>(impostor, "demo:join", { demoId });
+      expect(joinAck.ok).toBe(true);
+
+      // A socket carrying the GM cookie IS the gm.
+      const gm = connectDemo(cookie);
+      const realAck = await emitAck<{ ok: boolean; playerCount: number }>(gm, "demo:gm", { demoId });
+      expect(realAck.ok).toBe(true);
+      const realEnd = await emitAck<{ ok: boolean }>(gm, "demo:end", { demoId });
+      expect(realEnd.ok).toBe(true);
+      expect(srv.demoHub.get(demoId)).toBeUndefined();
+    } finally {
+      delete process.env.GM_PASSWORD;
+    }
+  });
+
+  it("gm subscribe acks ok with playerCount/capacity and receives demo:state", async () => {
+    const demoId = srv.demoHub.createDemo();
+    const gm = connectDemo();
+    const statePromise = nextEvent<{ demoId: string; joined: number; capacity: number }>(gm, "demo:state");
+    const ack = await emitAck<{ ok: boolean; playerCount: number; capacity: number; error?: string }>(
+      gm,
+      "demo:gm",
+      { demoId },
+    );
+    expect(ack.ok).toBe(true);
+    expect(ack.playerCount).toBe(0);
+    expect(ack.capacity).toBe(5);
+    const state = await statePromise;
+    expect(state).toEqual({ demoId, joined: 0, capacity: 5 });
+  });
+
+  it("player join acks ok with a greeting; demo:state reaches the gm socket", async () => {
+    const demoId = srv.demoHub.createDemo();
+    const gm = connectDemo();
+    await emitAck(gm, "demo:gm", { demoId });
+    const statePromise = nextEvent<{ demoId: string; joined: number; capacity: number }>(gm, "demo:state");
+
+    const player = connectDemo();
+    const ack = await emitAck<{
+      ok: boolean;
+      playerToken?: string;
+      playerNumber?: number;
+      greeting?: string;
+      capacity?: number;
+      error?: string;
+    }>(player, "demo:join", { demoId });
+    expect(ack.ok).toBe(true);
+    expect(ack.playerToken).toMatch(/^[0-9a-f]{32}$/);
+    expect(ack.playerNumber).toBe(1);
+    expect(typeof ack.greeting).toBe("string");
+    expect(ack.greeting!.length).toBeGreaterThan(0);
+    expect(ack.capacity).toBe(5);
+
+    const state = await statePromise;
+    expect(state.joined).toBe(1);
+    expect(state.capacity).toBe(5);
+  });
+
+  it("unknown demo id → gm and join acks unknown_demo", async () => {
+    const gm = connectDemo();
+    const gmAck = await emitAck<{ ok: boolean; error?: string; code?: string }>(gm, "demo:gm", { demoId: "zzzzzz" });
+    expect(gmAck.ok).toBe(false);
+    expect(gmAck.code).toBe("unknown_demo");
+    const joinAck = await emitAck<{ ok: boolean; error?: string; code?: string }>(gm, "demo:join", { demoId: "zzzzzz" });
+    expect(joinAck.ok).toBe(false);
+    expect(joinAck.code).toBe("unknown_demo");
+  });
+
+  it("6 joins → the 6th gets demo_full", async () => {
+    const demoId = srv.demoHub.createDemo();
+    const players = Array.from({ length: 6 }, () => connectDemo());
+    const acks = await Promise.all(
+      players.map((p) =>
+        emitAck<{ ok: boolean; error?: string; code?: string; playerNumber?: number }>(p, "demo:join", { demoId }),
+      ),
+    );
+    for (let i = 0; i < 5; i++) {
+      expect(acks[i]!.ok).toBe(true);
+      expect(acks[i]!.playerNumber).toBe(i + 1);
+    }
+    expect(acks[5]!.ok).toBe(false);
+    expect(acks[5]!.code).toBe("demo_full");
+  });
+
+  it("demo:leave frees the slot and broadcasts the new state", async () => {
+    const demoId = srv.demoHub.createDemo();
+    const players = Array.from({ length: 5 }, () => connectDemo());
+    const acks = await Promise.all(
+      players.map((p) =>
+        emitAck<{ ok: boolean; playerToken?: string }>(p, "demo:join", { demoId }),
+      ),
+    );
+    expect(acks.every((a) => a.ok)).toBe(true);
+
+    const gm = connectDemo();
+    await emitAck(gm, "demo:gm", { demoId });
+    const statePromise = nextEvent<{ joined: number }>(gm, "demo:state");
+
+    const leaveAck = await emitAck<{ ok: boolean }>(players[0]!, "demo:leave", {
+      demoId,
+      playerToken: acks[0]!.playerToken,
+    });
+    expect(leaveAck).toEqual({ ok: true });
+
+    const state = await statePromise;
+    expect(state.joined).toBe(4);
+
+    const replacement = connectDemo();
+    const reAck = await emitAck<{ ok: boolean; playerNumber?: number; error?: string }>(
+      replacement,
+      "demo:join",
+      { demoId },
+    );
+    expect(reAck.ok).toBe(true);
+    expect(reAck.playerNumber).toBe(5);
+  });
+
+  it("malformed payloads ack ok:false with bad_payload", async () => {
+    const demoId = srv.demoHub.createDemo();
+    const s = connectDemo();
+    const gmAck = await emitAck<{ ok: boolean; error?: string; code?: string }>(s, "demo:gm", { demoId, extra: 1 });
+    expect(gmAck.ok).toBe(false);
+    expect(gmAck.code).toBe("bad_payload");
+  });
+
+  it("demo:end requires the gm role; ending emits demo:ended and later joins get unknown_demo", async () => {
+    const demoId = srv.demoHub.createDemo();
+    const player = connectDemo();
+    await emitAck<{ ok: boolean; playerToken?: string }>(player, "demo:join", { demoId });
+
+    // A player socket (no gm role) may not end the demo.
+    const forbidden = await emitAck<{ ok: boolean; error?: string; code?: string }>(player, "demo:end", { demoId });
+    expect(forbidden.ok).toBe(false);
+    expect(forbidden.code).toBe("forbidden");
+    expect(srv.demoHub.get(demoId)).toBeDefined();
+
+    const gm = connectDemo();
+    await emitAck(gm, "demo:gm", { demoId });
+    const endedPromise = nextEvent<{ demoId: string }>(gm, "demo:ended");
+    const endAck = await emitAck<{ ok: boolean }>(gm, "demo:end", { demoId });
+    expect(endAck).toEqual({ ok: true });
+    expect(await endedPromise).toEqual({ demoId });
+    expect(srv.demoHub.get(demoId)).toBeUndefined();
+
+    const late = connectDemo();
+    const lateAck = await emitAck<{ ok: boolean; error?: string; code?: string }>(late, "demo:join", { demoId });
+    expect(lateAck.ok).toBe(false);
+    expect(lateAck.code).toBe("unknown_demo");
+  });
+
+  it("player disconnect holds the slot through the hub's grace window", async () => {
+    const demoId = srv.demoHub.createDemo();
+    const p1 = connectDemo();
+    const first = await emitAck<{ ok: boolean; playerToken?: string }>(p1, "demo:join", { demoId });
+    const p2 = connectDemo();
+    await emitAck(p2, "demo:join", { demoId });
+    expect(srv.demoHub.count(demoId)).toBe(2);
+
+    // Socket-level disconnect routes through hub.disconnectPlayer (grace):
+    // the slot is still counted immediately after the drop.
+    p1.disconnect();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(srv.demoHub.count(demoId)).toBe(2);
+
+    // Rejoin with the same token inside the grace window → same slot.
+    const rejoiner = connectDemo();
+    const rejoin = await emitAck<{ ok: boolean; playerNumber?: number }>(rejoiner, "demo:join", {
+      demoId,
+      playerToken: first.playerToken,
+    });
+    expect(rejoin.ok).toBe(true);
+    expect(rejoin.playerNumber).toBe(1);
+  });
+});
+
+describe("POST /api/demo (GM gate + room creation)", () => {
+  it("creates a demo → 201 { ok, demoId, url } when GM auth is disabled", async () => {
+    const res = await fetch(`http://127.0.0.1:${port}/api/demo`, { method: "POST" });
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { ok: boolean; demoId: string; url: string };
+    expect(body.ok).toBe(true);
+    expect(body.demoId).toMatch(/^[0-9a-f]{6}$/);
+    expect(body.url).toBe(`/demo/${body.demoId}`);
+    expect(srv.demoHub.get(body.demoId)).toBeDefined();
+  });
+
+  it("401 gm_login_required when GM auth is enabled and the request is not GM-authed", async () => {
+    process.env.GM_PASSWORD = "test-pw";
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/demo`, { method: "POST" });
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({ ok: false, error: "gm_login_required" });
+    } finally {
+      delete process.env.GM_PASSWORD;
+    }
+  });
+
+  it("201 when GM auth is enabled and a valid GM cookie is present", async () => {
+    process.env.GM_PASSWORD = "test-pw";
+    try {
+      const login = await fetch(`http://127.0.0.1:${port}/api/gm/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "test-pw" }),
+      });
+      const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+      const res = await fetch(`http://127.0.0.1:${port}/api/demo`, {
+        method: "POST",
+        headers: { cookie },
+      });
+      expect(res.status).toBe(201);
+      const body = (await res.json()) as { ok: boolean; demoId: string };
+      expect(body.ok).toBe(true);
+    } finally {
+      delete process.env.GM_PASSWORD;
+    }
+  });
+});

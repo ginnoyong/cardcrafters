@@ -63,6 +63,7 @@ import type { ImageQueue } from "../queue/queue";
 import type { GameHub } from "../game/hub";
 import type { ItemRow, PlayerRow, Repository, TeamRow } from "../repo/repository";
 import { socketAuthMiddleware, type SocketData } from "./auth";
+import { isGmAuthEnabled } from "../auth/gm-auth";
 import { gameRoom, gmRoom, presenterRoom, roomsForIdentity, teamRoom, type WsIdentity } from "./rooms";
 
 /** Standard ack shape for every client→server call. */
@@ -780,6 +781,15 @@ export function registerSocketHandlers(
           ackOk(ack, { identity, rooms });
           const sync = await buildSyncFull(hub, repo, identity.gameId, identity);
           socket.emit("sync:full", { ...sync, ...hub.stamp(identity.gameId) });
+          return;
+        }
+
+        // GM password gate (BEFORE the code check): when password auth is
+        // enabled, a GM-role join must carry a valid cc_gm_auth cookie from
+        // the /gm login. Presenter-role sockets are deliberately untouched —
+        // the presenter board is a public big-screen view.
+        if (payload.role === "gm" && isGmAuthEnabled() && !data.gmAuthed) {
+          ackFail(ack, "gm_login_required", "GM login required — open /gm and enter the password");
           return;
         }
 

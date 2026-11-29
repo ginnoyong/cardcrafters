@@ -33,6 +33,7 @@ import dynamic from "next/dynamic";
 import { DEFAULT_CARD_RATIO_H, DEFAULT_CARD_RATIO_W } from "@cardcrafters/shared";
 
 import CardBack, { montageFaceStyle } from "@/components/CardBack";
+import { cardDisplayLabel } from "@/components/Standings";
 import type { ClientTeam } from "@/lib/store";
 
 // Client-only: react-konva throws at module load under Next's bundled React
@@ -77,7 +78,8 @@ export default function TeamJudgeCard({
    *  payload carries the round-fallback greeting keyed by anonymous cardId
    *  (players cannot map cardId→team, so own-card views pass it here). */
   greetingOverride?: string;
-  /** The scoring card's label ("Card A", …) when one exists. */
+  /** The scoring card's label ("Card A", …) when one exists — rendered
+   *  via cardDisplayLabel so the card's identity always reads "Team A". */
   cardLabel: string | null;
   /** The team's live score tally (null = no votes / no scoring row). */
   tally: { avg: number; count: number } | null;
@@ -125,7 +127,10 @@ export default function TeamJudgeCard({
   const readyItems = team.items.filter((i) => i.status === "ready");
 
   // Label identity — real team names are never rendered (GM-only data).
-  const identityLabel = cardLabel ?? `Card ${team.label}`;
+  // Unified identity: every surface reads "Team {label}" — a scoring card's
+  // wire label ("Card A") is display-transformed, the team fallback is
+  // already in the Team-form.
+  const identityLabel = cardLabel ? cardDisplayLabel(cardLabel) : `Team ${team.label}`;
 
   return (
     <section

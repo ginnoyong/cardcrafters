@@ -1,11 +1,13 @@
 /**
- * team-label-sort — the GM mini grid must always read "Card A → Card E"
- * regardless of the snapshot's (shuffled) team order.
+ * team-label-sort — the GM mini grid must always read "Team A → Team E"
+ * (open identity — every surface displays "Team {label}") regardless of the
+ * snapshot's (shuffled) team order.
  *
  * TEAM_LABELS (apps/web/src/server/game/hub.ts) is A..J — MAX_TEAMS = 10,
  * single letters only — so the pool supports exactly the 10-team case tested
- * here ("Card B" < "Card J"); the numeric-suffix branch covers the
- * `Card ${i + 1}` fallback shape for pools beyond the letters.
+ * here; the numeric-suffix branch covers the `Card ${i + 1}` fallback shape
+ * for pools beyond the letters (wire card labels like "Card B" sort the
+ * same way as bare "B" via the shared prefix-stripping comparison).
  */
 
 import { describe, expect, it } from "vitest";

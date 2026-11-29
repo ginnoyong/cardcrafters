@@ -35,11 +35,13 @@ const CardCanvas = dynamic(() => import("@/components/player/CardCanvas"), {
 });
 import ActivityFeed from "@/components/player/ActivityFeed";
 import CardBack from "@/components/CardBack";
-import NoUndoNotice from "@/components/player/NoUndoNotice";
-import PromptBar, { createPromptBarHandle, type PromptBarHandle } from "@/components/player/PromptBar";
+import NoUndoNotice, { NOUNDO_ACK_KEY } from "@/components/player/NoUndoNotice";
+import MySubmissions from "@/components/player/MySubmissions";
+import { selectMyItems } from "@/components/player/my-items";
+import PromptBar from "@/components/player/PromptBar";
 import RatingPanel, { type ScoreSubmitOutcome } from "@/components/player/RatingPanel";
 import TeamJudgeCard from "@/components/TeamJudgeCard";
-import { PeoplesChoiceBanner, StandingsList, WinnerBanner, teamLabel } from "@/components/Standings";
+import { PeoplesChoiceBanner, StandingsList, WinnerBanner, teamLabel, cardDisplayLabel } from "@/components/Standings";
 import {
   createGameSocket,
   emitAck,
@@ -60,6 +62,22 @@ import {
 const SESSION_COOKIE = "cc_session";
 /** localStorage key for the last used nickname (prefill on a fresh join). */
 const NICKNAME_KEY = "cc_nickname";
+
+/** ITEM 3: phase → badge accent class for the player phase badges. The
+ *  accent classes (.cc-badge-build / .cc-badge-score / .cc-badge-judge) live
+ *  in globals.css; phases without an accent keep the neutral .cc-badge. */
+function badgeClass(phase: string): string {
+  switch (phase) {
+    case PHASE.BUILD:
+      return "cc-badge cc-badge-build";
+    case PHASE.SCORING:
+      return "cc-badge cc-badge-score";
+    case PHASE.JUDGING:
+      return "cc-badge cc-badge-judge";
+    default:
+      return "cc-badge";
+  }
+}
 
 /** Inline style for poster/sticker boxes: lock the box to the game's card
  *  ratio (aspect-ratio) and publish the ratio as custom props so the CSS
@@ -156,6 +174,10 @@ function onceConnected(
 function WaitingScreen({ identity }: { identity: JoinIdentity }) {
   const { snapshot, dispatch, setMyPlayerId } = useGameStore();
   const [connected, setConnected] = useState(false);
+  // ITEM 9: persistent reconnect banner — true only after the socket has
+  // successfully connected at least once, cleared again on reconnect.
+  const [lostConnection, setLostConnection] = useState(false);
+  const everConnectedRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [highlightItemId, setHighlightItemId] = useState<string | null>(null);
   // BUILD flip state: false = the sticker CardCanvas (the default face),
@@ -189,9 +211,16 @@ function WaitingScreen({ identity }: { identity: JoinIdentity }) {
     const unsubscribers: Array<() => void> = [];
 
     socket.on("connect", () => {
+      setConnected(true);
+      setLostConnection(false);
       // Rejoin with the sessionToken only (server reconnect path) → sync:full.
+      // ITEM 9 alignment with the GM/presenter surfaces: the reconnect flag
+      // arms only on a SUCCESSFUL JOIN (where the session is actually
+      // established), not on the raw transport connect — a transport-level
+      // connect that the join ack then refuses is not a "lost connection".
       void emitAck<AckResult>(socket, "join", joinPayload({ role: "player" })).then((ack) => {
         if (ack.ok) {
+          everConnectedRef.current = true;
           setConnected(true);
           setError(null);
         } else {
@@ -276,6 +305,11 @@ function WaitingScreen({ identity }: { identity: JoinIdentity }) {
       onEvent<Record<string, unknown>>(socket, "winnerAnnounced", (payload) =>
         dispatch({ type: "winnerAnnounced", payload }),
       ),
+      // ITEM 9: track transport drops after a successful connect so the
+      // persistent reconnect banner can show (cleared on the next connect).
+      onEvent<Record<string, unknown>>(socket, "disconnect", () => {
+        if (everConnectedRef.current) setLostConnection(true);
+      }),
     );
 
     socket.connect();
@@ -335,19 +369,28 @@ function WaitingScreen({ identity }: { identity: JoinIdentity }) {
     (snapshot?.standings.find((s) => s.teamId === snapshot.peoplesChoiceTeamId)?.label
       ? `Team ${snapshot.standings.find((s) => s.teamId === snapshot.peoplesChoiceTeamId)!.label}`
       : "");
-  // Rated summary for JUDGING ("Your ratings: Card B: 7 · Card C: 5").
+  // Rated summary for JUDGING ("Your ratings: Team B: 7 · Team C: 5") —
+  // open identity: card labels render as "Team {letter}" (cardDisplayLabel).
   const ratedSummary =
     snapshot && Object.keys(snapshot.myScores).length > 0
       ? Object.entries(snapshot.myScores)
           .map(([cardId, value]) => {
             const card = snapshot.scoring?.cards.find((c) => c.cardId === cardId);
-            return `${card?.label ?? "a card"}: ${value}`;
+            return `${card ? cardDisplayLabel(card.label) : "a card"}: ${value}`;
           })
           .join(" · ")
       : null;
   // NO-UNDO notice: only before the player's FIRST accepted submission
-  // (ledger empty) — NoUndoNotice itself also checks the localStorage ack.
+  // (ledger empty) — NoUndoNotice itself also checks the localStorage ack
+  // (per game, keyed on identity.code).
   const noUndoNeeded = build && Object.keys(snapshot?.myItems ?? {}).length === 0;
+  // ITEM 12: always-visible sticker status — THIS player's own submission
+  // rows (owner ledger + team rows merged; see my-items.ts) for the compact
+  // strip under the prompt bar during BUILD.
+  const myItems = useMemo(
+    () => (snapshot ? selectMyItems(snapshot, identity.teamId, identity.playerId) : []),
+    [snapshot, identity.teamId, identity.playerId],
+  );
   // BUILD flip face content: the flip target is the AI poster only when it
   // is actually on screen (ready status + image URL) — while generating or
   // after a fallback the flip target is the CardBack placeholder instead,
@@ -463,6 +506,11 @@ function WaitingScreen({ identity }: { identity: JoinIdentity }) {
         </h1>
         <ConnectionDot connected={connected} />
       </header>
+      {/* ITEM 9: persistent reconnect banner — shows whenever the live socket
+          drops after a successful connect (the dot alone is too subtle). */}
+      {lostConnection ? (
+        <p role="status" className="cc-error">Connection lost — retrying…</p>
+      ) : null}
       {error ? (
         <p role="alert" className="cc-error">
           {error}
@@ -479,7 +527,8 @@ function WaitingScreen({ identity }: { identity: JoinIdentity }) {
           {build ? (
             <section className="cc-card cc-build-head" aria-label="your team">
               <h2>Team {team.label}</h2>
-              <p className="cc-badge">
+              {/* ITEM 3: phase-colored badge accent (globals.css owns the palette). */}
+              <p className={badgeClass(snapshot.phase)}>
                 {phaseLabel(snapshot.phase)} · round {snapshot.round}
                 {remainingLabel ? ` · ⏱ ${remainingLabel}` : snapshot.phaseEndsAt ? " · timed" : ""}
               </p>
@@ -520,7 +569,15 @@ function WaitingScreen({ identity }: { identity: JoinIdentity }) {
                 wiring={promptWiring}
               />
 
-              {noUndoNeeded ? <NoUndoNotice /> : null}
+              {/* ITEM 12: always-visible sticker status strip (BUILD only) —
+                  every submission's lifecycle chip stays on screen under the
+                  prompt bar (it also appears in the flip-panel ActivityFeed;
+                  duplication across contexts is accepted per plan). */}
+              <MySubmissions items={myItems} onHighlight={handleHighlight} />
+
+              {noUndoNeeded ? (
+                <NoUndoNotice ackKey={`${NOUNDO_ACK_KEY}:${identity.code}`} />
+              ) : null}
 
               <section className="cc-build-stage" aria-label="your team's card">
                 <div className="cc-build-visual is-flippable">
@@ -657,15 +714,35 @@ function WaitingScreen({ identity }: { identity: JoinIdentity }) {
                 />
               ) : null}
 
+              {/* ITEM 10: during REVEAL/RESULTS the winner + public
+                  standings render ABOVE the own-card section — the payoff
+                  beats the artifact. SCORING/JUDGING keep the original
+                  order (card first). */}
+              {revealing || results ? (
+                <>
+                  <WinnerBanner label={winnerLabel || "…"} testId="player-winner-banner" />
+                  {results && peoplesChoiceLabel ? (
+                    <PeoplesChoiceBanner label={peoplesChoiceLabel} testId="player-peoples-choice" />
+                  ) : null}
+                  {snapshot.standings.length > 0 ? (
+                    <StandingsList
+                      standings={snapshot.standings}
+                      winnerTeamId={snapshot.winnerTeamId}
+                      peoplesChoiceTeamId={snapshot.peoplesChoiceTeamId}
+                      testId="player-standings"
+                    />
+                  ) : null}
+                </>
+              ) : null}
+
               {/* Own-card section: titled "Your team's card" (visible in
                   SCORING and beyond). The timer chip rides the header row in
                   SCORING — the pre-scoring gap keeps the countdown visible
                   even though the RatingPanel (with its own timer) isn't
                   rendered yet; JUDGING+ has no running timer, so nothing
                   renders when remainingLabel is null. cardLabel stays null:
-                  the scoring card's label is the card's own anonymous
-                  identity ("Card A"…) — TeamJudgeCard falls back to
-                  team.label so its header reads "Team A". */}
+                  TeamJudgeCard's team fallback already renders the open
+                  team identity — its header reads "Team A". */}
               <section className="cc-card" aria-label="your team's card" data-testid="your-teams-card">
                 <div className="cc-own-card-head">
                   <h3>Your team's card</h3>
@@ -698,36 +775,17 @@ function WaitingScreen({ identity }: { identity: JoinIdentity }) {
                   <p className="cc-hint">Ratings are locked — the host is picking the winner.</p>
                   {ratedSummary ? <p className="cc-hint">Your ratings: {ratedSummary}</p> : null}
                 </section>
-              ) : revealing || results ? (
-                // REVEAL/RESULTS: the winner ("The winner is…") + the public
-                // standings when the server has broadcast them.
-                <>
-                  <WinnerBanner label={winnerLabel || "…"} testId="player-winner-banner" />
-                  {results && peoplesChoiceLabel ? (
-                    <PeoplesChoiceBanner label={peoplesChoiceLabel} testId="player-peoples-choice" />
-                  ) : null}
-                  {snapshot.standings.length > 0 ? (
-                    <StandingsList
-                      standings={snapshot.standings}
-                      winnerTeamId={snapshot.winnerTeamId}
-                      peoplesChoiceTeamId={snapshot.peoplesChoiceTeamId}
-                      testId="player-standings"
-                    />
-                  ) : null}
-                </>
-              ) : snapshot.phase === PHASE.SCORING ? (
-                // SCORING without a scoring order (the pre-scoring gap):
-                // nothing extra — the "Your team's card" section above plus
-                // the activity feed below already cover the screen (the
+              ) : revealing || results || snapshot.phase === PHASE.SCORING ? (
+                // REVEAL/RESULTS: already rendered ABOVE the own-card section
+                // (ITEM 10). SCORING without a scoring order (the pre-scoring
+                // gap): nothing extra — the "Your team's card" section above
+                // plus the activity feed below already cover the screen (the
                 // TeamJudgeCard hero replaces the old "Getting the rating
-                // cards ready…" wait box).
+                // cards ready…" wait box). The old final else ("Time's up —
+                // the host locked the cards") was DEAD: locked ⊆ {SCORING,
+                // JUDGING, REVEAL, RESULTS}, all exhausted above.
                 null
-              ) : (
-                <section className="cc-card" aria-label="build ended" role="status">
-                  <h3>Time's up — the host locked the cards</h3>
-                  <p className="cc-hint">Your team's finished card is shown above.</p>
-                </section>
-              )}
+              ) : null}
             </>
           )}
 
@@ -740,7 +798,9 @@ function WaitingScreen({ identity }: { identity: JoinIdentity }) {
         <>
           <section className="cc-card" aria-label="your team">
             <h2>{team ? `Team ${team.label}` : "Your team"}</h2>
-            <p className="cc-badge">
+            {/* ITEM 3: phase-colored badge accent here too (neutral while
+                connecting — no phase yet). */}
+            <p className={snapshot ? badgeClass(snapshot.phase) : "cc-badge"}>
               {snapshot ? `${phaseLabel(snapshot.phase)} · round ${snapshot.round}` : "Connecting…"}
             </p>
             {snapshot?.theme ? (
@@ -799,6 +859,29 @@ export default function JoinClient({ token }: { token: string }) {
   const [nickname, setNickname] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Pre-join team hint: the URL token maps server-side to a team, so we ask
+  // the public GET /api/games/join-info route (leaks ONLY the label letter)
+  // and show "Team {label}" above the nickname form. Non-blocking: the form
+  // renders immediately; on 404/fetch failure we show nothing extra — the
+  // submit flow already surfaces invalid tokens via the join error.
+  const [teamLabelHint, setTeamLabelHint] = useState<string | null>(null);
+  useEffect(() => {
+    if (!token) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch(`/api/games/join-info?token=${encodeURIComponent(token)}`);
+        if (!res.ok) return;
+        const body = (await res.json()) as { ok: boolean; teamLabel?: string };
+        if (!cancelled && body.ok && body.teamLabel) setTeamLabelHint(body.teamLabel);
+      } catch {
+        // Hint is optional — network failure just means no hint.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [token]);
 
   const attemptJoin = useCallback(
     async (
@@ -907,6 +990,11 @@ export default function JoinClient({ token }: { token: string }) {
           );
         }}
       >
+        {teamLabelHint ? (
+          <p className="cc-hint">
+            You're joining <strong>Team {teamLabelHint}</strong>
+          </p>
+        ) : null}
         <label htmlFor="nickname">
           Your nickname (max 20 characters)
           <input

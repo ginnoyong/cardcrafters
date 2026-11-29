@@ -70,6 +70,12 @@ Key environment variables (see `.env.example` for the full list):
 | `AI_MAX_CONCURRENT_IMAGES` | `3` | Cap for image generations specifically |
 | `CC_IMAGE_CONCURRENCY` | `4` | Sticker queue worker concurrency |
 
+## GM login & Demo mode
+
+**GM login:** set `GM_PASSWORD` (empty/unset in local dev = login disabled, everything behaves as before). When set, `/gm` is password-gated: game creation, the `?full=1` summary, card export, `POST /api/demo`, and GM socket joins all require the `cc_gm_auth` cookie issued by `/gm/login`. On Railway, set it in the project's Variables. The cookie is HMAC-signed with `SESSION_SECRET` (falling back to a hash of `GM_PASSWORD`) and lasts 7 days; a "Log out" button on `/gm` clears it.
+
+**Demo mode:** the "▶ Demo" button on `/gm` creates an in-memory demo room and shows a QR code + plain link for `/demo/<id>`. Scanning or opening the link puts a player straight into a demo player UI — no name, no join form — where they receive an AI-generated greeting card message (static fallback text if the AI provider is unavailable). Up to 5 players per demo; no timer, no scoring, no judging — just one Exit button that leaves the demo. Demos are process-local: they reset when the server restarts and expire after 4 hours.
+
 The router throttles itself against OpenRouter's in-flight budget (402 `Retry-After` is honored) and fail-opens where safe: layout hints are best-effort, prompt validation falls back to a local word-count check on AI outage, and montage posters degrade to the composed card. Moderation is deliberately fail-closed.
 
 ## Hosting

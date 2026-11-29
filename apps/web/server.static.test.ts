@@ -22,6 +22,10 @@ let base: string;
 const written: string[] = [];
 
 beforeEach(async () => {
+  // Match the other createServer-booting suites: never engage BullMQ here
+  // (this file tests /static serving, not the queue) — otherwise the real
+  // .env REDIS_URL races with worker teardown under full-suite load.
+  delete process.env.REDIS_URL;
   const repo = new MemoryRepo();
   const ai = await createAiRouter({ repo, env: { AI_MODE: "mock", NODE_ENV: "test" } as unknown as NodeJS.ProcessEnv });
   srv = await createServer({ repo, enableNext: false, ai });

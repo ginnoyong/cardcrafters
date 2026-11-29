@@ -15,6 +15,15 @@ export const MAX_TEAMS = 10;
 export const MAX_TEAM_MEMBERS = 12;
 /** Minimum players per team (solo play allowed). */
 export const MIN_TEAM_MEMBERS = 1;
+
+// ---------------------------------------------------------------------------
+// Demo mode (in-memory, no repo / no GameHub — see server/demo/demo-hub.ts)
+// ---------------------------------------------------------------------------
+
+/** Maximum players per demo room. */
+export const MAX_DEMO_PLAYERS = 5;
+/** Demo room time-to-live: rooms older than this are pruned on the next join. */
+export const DEMO_TTL_MS = 4 * 60 * 60 * 1000;
 /** Maximum words per item prompt (see words.ts countWords for the counter). */
 export const MAX_PROMPT_WORDS = 6;
 

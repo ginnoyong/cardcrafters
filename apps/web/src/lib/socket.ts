@@ -46,6 +46,20 @@ export function createGameSocket(opts: SocketAuthOptions = {}): Socket {
   });
 }
 
+/**
+ * Create (but do not connect) a socket for the DEMO namespace — the in-memory
+ * greeting-card demo rooms (see server/demo/demo-hub.ts). Fully separate from
+ * the game sockets: no auth payload, no GameHub, no shared middleware.
+ * Call `socket.connect()` when the UI is ready.
+ */
+export function createDemoSocket(): Socket {
+  return io(window.location.origin + "/demo", {
+    path: "/socket.io",
+    transports: ["websocket"],
+    autoConnect: false,
+  });
+}
+
 /** Build a validated `join` payload (throws if it would violate the schema). */
 export function joinPayload(input: {
   role: Role;
@@ -90,6 +104,7 @@ export function friendlyJoinError(error: string | undefined): string {
   if (/is full/i.test(e)) return "That team is full (12 players max) — pick another team's QR code.";
   if (/game_in_progress|LOBBY/i.test(e)) return "The game is already underway — ask your host to start a new round.";
   if (/stale session/i.test(e)) return "Your saved session expired. Join again with your team's QR code.";
+  if (/gm_login_required/i.test(e)) return "GM login required — open /gm/login and enter the password.";
   return e || "Join failed — please try again.";
 }
 

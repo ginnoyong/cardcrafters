@@ -11,6 +11,10 @@
  *   GET  /api/games/:code    game summary → { phase, round, theme, teams[] }
  *                            (joinToken per team + per-team greeting only
  *                            with ?full=1 — GM/QR use)
+ *   GET  /api/games/join-info?token=<joinToken>
+ *                            pre-join team hint for the player join page →
+ *                            { teamLabel } (the bare letter ONLY — the token
+ *                            is a capability, nothing else leaks)
  *
  * NOTE: gmUrl embeds the game code (/gm?code=…). GM auth IS "knowing the
  * code" for this party game (documented in ws/auth.ts) — anyone with the URL
@@ -26,6 +30,7 @@ import { z } from "zod";
 
 import type { AiRouter } from "../ai/router";
 import { DEFAULT_MONTAGE_DIR } from "../flows/montage-accumulator";
+import { isGmAuthEnabled } from "../auth/gm-auth";
 import { generateGreetingsForGame } from "../flows/greetings";
 import type { GameHub, RoomEmitter } from "../game/hub";
 import { latestGreetingText, resolveCardGreeting } from "../game/scoring-card-extras";
@@ -57,7 +62,7 @@ interface CreateGameBody {
 }
 
 /** Read + JSON-parse a request body (rejects >1MB, malformed JSON). */
-function readJsonBody(req: import("node:http").IncomingMessage): Promise<unknown> {
+export function readJsonBody(req: import("node:http").IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -83,7 +88,7 @@ function readJsonBody(req: import("node:http").IncomingMessage): Promise<unknown
   });
 }
 
-function sendJson(res: import("node:http").ServerResponse, status: number, body: unknown): void {
+export function sendJson(res: import("node:http").ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { "content-type": "application/json" });
   res.end(JSON.stringify(body));
 }
@@ -197,12 +202,20 @@ export async function handleApiRequest(
   repo: Repository,
   ai?: AiRouter,
   io?: RoomEmitter,
+  opts: { gmAuthed?: boolean } = {},
 ): Promise<boolean> {
   const url = new URL(req.url ?? "/", "http://localhost");
   const path = url.pathname;
 
   // POST /api/games — create a game (GM console landing).
   if (req.method === "POST" && (path === "/api/games" || path === "/api/games/")) {
+    // GM password gate: when auth is enabled, only a request carrying a valid
+    // cc_gm_auth cookie may create games. (Evaluated at call time — env reads
+    // are never cached.)
+    if (isGmAuthEnabled() && !opts.gmAuthed) {
+      sendJson(res, 401, { ok: false, error: "gm_login_required" });
+      return true;
+    }
     let body: CreateGameBody = {};
     try {
       body = (await readJsonBody(req)) as CreateGameBody;
@@ -284,6 +297,30 @@ export async function handleApiRequest(
     } catch (err) {
       sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : "create failed" });
     }
+    return true;
+  }
+
+  // GET /api/games/join-info?token=<joinToken> — pre-join team label for the
+  // player join page (/join/[token]) so the nickname form can show which
+  // team the link targets BEFORE submitting. Players never hold the GM
+  // cookie, so this route is deliberately NOT gated by GM auth. The join
+  // token is a capability: the response leaks NOTHING but the public team
+  // label letter (the same form the client already renders as "Team {label}")
+  // — no team id, no game code, no player list. A bogus token 404s; the
+  // client treats that as "show no hint" (the join submit flow already
+  // surfaces invalid tokens).
+  if (req.method === "GET" && path === "/api/games/join-info") {
+    const token = url.searchParams.get("token") ?? "";
+    if (!token) {
+      sendJson(res, 400, { ok: false, error: "token_required" });
+      return true;
+    }
+    const team = await repo.getTeamByJoinToken(token);
+    if (!team) {
+      sendJson(res, 404, { ok: false, error: "unknown_join_token" });
+      return true;
+    }
+    sendJson(res, 200, { ok: true, teamLabel: team.label });
     return true;
   }
 
@@ -413,6 +450,11 @@ function sanitizeFileNamePart(name: string): string {
 // into a clean 500 JSON instead of a half-flushed zip.
 const exportMatch = /^\/api\/games\/([A-Za-z0-9]+)\/export\/cards$/.exec(path);
 if (req.method === "GET" && exportMatch) {
+  // GM password gate — the exported zip carries every team's card imagery.
+  if (isGmAuthEnabled() && !opts.gmAuthed) {
+    sendJson(res, 401, { ok: false, error: "gm_login_required" });
+    return true;
+  }
   const code = exportMatch[1]!;
   const game = await hub.gameByCode(code);
   if (!game) {
@@ -496,6 +538,13 @@ if (req.method === "GET" && exportMatch) {
   const match = /^\/api\/games\/([A-Za-z0-9]+)$/.exec(path);
   if (req.method === "GET" && match) {
     const code = match[1]!;
+    // GM password gate ONLY for ?full=1 — that variant is the only summary
+    // shape that leaks joinTokens (the GM console's QR view). The plain
+    // summary (presenter/players polling) stays public.
+    if (url.searchParams.get("full") === "1" && isGmAuthEnabled() && !opts.gmAuthed) {
+      sendJson(res, 401, { ok: false, error: "gm_login_required" });
+      return true;
+    }
     const game = await hub.gameByCode(code);
     if (!game) {
       sendJson(res, 404, { ok: false, error: "unknown_code", code });

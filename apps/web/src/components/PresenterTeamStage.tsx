@@ -13,8 +13,10 @@
  *                          team's honours show — cycle to another team and
  *                          its own banner (if any) takes their place.
  *   .cc-stage-meta (conditional — card label / live score tally chip)
- *     - cardLabel → a .cc-badge ("Card A" …) — SCORING cards carry the
- *                   round's card label (label identity only, no team names).
+ *     - cardLabel → a .cc-badge ("Team A" …) — the round's card label
+ *                   rendered via cardDisplayLabel: identity is OPEN (cards
+ *                   were built openly in front of the room), so the badge
+ *                   shows team identity; real team names stay GM-only.
  *     - tally     → the shared JudgeScoreChip ("7.5 avg · 3 votes" /
  *                   "no votes yet") — passed during SCORING/JUDGING where
  *                   live tallies are public; omitted (undefined) on
@@ -56,6 +58,7 @@ import dynamic from "next/dynamic";
 import { DEFAULT_CARD_RATIO_H, DEFAULT_CARD_RATIO_W } from "@cardcrafters/shared";
 
 import { montageFaceStyle } from "@/components/CardBack";
+import { cardDisplayLabel } from "@/components/Standings";
 import { JudgeScoreChip } from "@/components/TeamJudgeCard";
 import type { ClientTeam } from "@/lib/store";
 
@@ -94,8 +97,9 @@ export default function PresenterTeamStage({
    *  RESULTS); null = chip showing "no votes yet"; otherwise the
    *  "{avg} avg · {count} vote(s)" chip (SCORING/JUDGING). */
   tally?: { avg: number; count: number } | null;
-  /** The scoring card's label ("Card A", …) — shown as a badge in the stage
-   *  meta row (SCORING stage cards). Null/absent = no badge. */
+  /** The scoring card's wire label ("Card A", …) — rendered via
+   *  cardDisplayLabel as a "Team {letter}" badge in the stage meta row
+   *  (SCORING stage cards). Null/absent = no badge. */
   cardLabel?: string | null;
   /** Whether the prompt-transparency accordions render under the cards.
    *  Default true (JUDGING/REVEAL/RESULTS — prompts are public from JUDGING
@@ -148,7 +152,7 @@ export default function PresenterTeamStage({
 
       {cardLabel || tally !== undefined ? (
         <div className="cc-stage-meta">
-          {cardLabel ? <span className="cc-badge">{cardLabel}</span> : null}
+          {cardLabel ? <span className="cc-badge">{cardDisplayLabel(cardLabel)}</span> : null}
           {tally !== undefined ? <JudgeScoreChip tally={tally} /> : null}
         </div>
       ) : null}

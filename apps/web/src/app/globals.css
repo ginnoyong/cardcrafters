@@ -94,6 +94,25 @@ h3 {
   font-size: 0.85rem;
 }
 
+/* Phase-tinted badge variants (GM header PhaseBadge): same pill shape as
+   .cc-badge, but border + text take the phase hue at near-full strength —
+   sage BUILD / antique-brass SCORING / plum JUDGING, matching the phase
+   transition button colours (.cc-btn-build / -score / -judging). */
+.cc-badge-build {
+  border-color: #5f8f7d80;
+  color: #4a7a69;
+}
+
+.cc-badge-score {
+  border-color: #b08d5780;
+  color: #8a6c3e;
+}
+
+.cc-badge-judge {
+  border-color: #8b6b8b80;
+  color: #6d546d;
+}
+
 .cc-dot {
   font-size: 0.85rem;
   color: var(--ok);

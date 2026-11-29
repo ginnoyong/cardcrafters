@@ -12,15 +12,17 @@
  * poster + sticker CardCanvas from the client snapshot, so a 0-prompt team
  * shows its greeting + the phase-aware finished note instead of a blank
  * card):
- *  - SCORING: a LABEL-IDENTITY single-card stage — one card at a time with
- *    wrap-around prev/next and a live tally ("Card B · 7.5 avg · 3
- *    votes"); the team stage is suppressed (cycling team→card side by side
- *    would leak the card↔team mapping — server-side rule), and real team
- *    names are GM-only: players and the presenter get label identity only
- *    (cardId + "Card A"-style label, never teamName/teamId during SCORING).
- *    The card's team is resolved from the snapshot (prefer card.teamId —
- *    present from JUDGING onward; else a LABEL-LETTER match, "Card A" →
- *    team.label "A") and rendered via PresenterTeamStage with the prompt
+ *  - SCORING: a single-card stage — one card at a time with wrap-around
+ *    prev/next and a live tally ("Team B · 7.5 avg · 3 votes"); the team
+ *    stage is suppressed (cycling team→card side by side would double the
+ *    same card, and the card↔teamId mapping itself never rides the
+ *    presenter payload during SCORING — the server strips it). Card
+ *    identity is OPEN — the cards were built openly in front of the room —
+ *    so labels show team identity ("Team A", via cardDisplayLabel)
+ *    throughout; only real team names stay GM-only. The card's team is
+ *    resolved from the snapshot (prefer card.teamId — present from JUDGING
+ *    onward; else a LABEL-LETTER match, "Card A" → team.label "A") and
+ *    rendered via PresenterTeamStage with the prompt
  *    accordions SUPPRESSED (prompts are still anonymous during SCORING);
  *    the old flip-<img> PNG stage survives only as a defensive fallback
  *    when the team lookup misses (snapshot race / team removed).
@@ -42,7 +44,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 
-import { DEFAULT_CARD_RATIO_H, DEFAULT_CARD_RATIO_W, MAX_TEAM_MEMBERS, PHASE } from "@cardcrafters/shared";
+import { DEFAULT_CARD_RATIO_H, DEFAULT_CARD_RATIO_W, PHASE } from "@cardcrafters/shared";
 
 // Client-only: react-konva throws at module load under Next's bundled React
 // (version check) — never evaluate it during SSR/prerender.
@@ -64,7 +66,7 @@ import {
   resolvePresenterCardTeam,
 } from "@/lib/presenter-focus";
 import { sortByTeamLabel } from "@/lib/team-label-sort";
-import { StandingsList } from "@/components/Standings";
+import { StandingsList, cardDisplayLabel } from "@/components/Standings";
 import PresenterTeamStage from "@/components/PresenterTeamStage";
 import { GameStoreProvider, phaseLabel, useGameStore, type SyncFullEvent, type ClientScoringCard, type ClientTeam } from "@/lib/store";
 
@@ -112,6 +114,12 @@ function PresenterBoard({
   const { snapshot, dispatch } = useGameStore();
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Lost-connection banner (reconnect UX): true only AFTER the first
+  // successful join (a first-connect failure is the plain "connecting…"
+  // state, not a lost connection), cleared on reconnect via the connect
+  // listener below.
+  const [connectionLost, setConnectionLost] = useState(false);
+  const everConnectedRef = useRef(false);
 
   // Live socket ref — the REVEAL "Show results" button emits reveal:ack over
   // the SAME socket the board joined with.
@@ -125,10 +133,18 @@ function PresenterBoard({
     socket.on("connect", () => {
       void emitAck<AckResult>(socket, "join", joinPayload({ role: "presenter", joinToken: code })).then(
         (ack) => {
-          if (ack.ok) setConnected(true);
-          else setError(ack.error);
+          if (ack.ok) {
+            setConnected(true);
+            everConnectedRef.current = true;
+            setConnectionLost(false); // reconnect after a drop clears the banner
+          } else setError(ack.error);
         },
       );
+    });
+    // Connection drop after a successful join → lost-connection banner
+    // (socket.io auto-reconnects; the banner clears on the next join ack).
+    socket.on("disconnect", () => {
+      if (everConnectedRef.current) setConnectionLost(true);
     });
 
     unsubscribers.push(
@@ -199,19 +215,35 @@ function PresenterBoard({
     };
   }, [code, dispatch]);
 
+  // Phase timer (BUILD/SCORING): ticks down from the snapshot's phaseEndsAt,
+  // drift-corrected against the server clock (phaseEndsAt null → null, no
+  // timer rendered). Dead since the phase-timer UI landed elsewhere — now
+  // wired into the header next to the connection dot.
+  const remaining = useCountdown(snapshot?.phaseEndsAt ?? null, snapshot?.serverNow ?? Date.now());
+
   // REVEAL → RESULTS via reveal:ack ("Show results" button). The server
   // allows GM OR presenter; failure surfaces once in the banner (the hub's
   // 30 s auto-expiry still moves the game to RESULTS as a backstop).
+  // Both reveal buttons carry a busy flag (the pickingWinner pattern): a
+  // double-click racing the ack after a phase flip would emit a second
+  // reveal:ack/reveal:extend that lands after REVEAL and surfaces a
+  // spurious "Could not show the results yet." error. Cleared when the ack
+  // settles (the phase change unmounts the buttons on success anyway).
+  const [showingResults, setShowingResults] = useState(false);
+  const [extendingReveal, setExtendingReveal] = useState(false);
   const showResults = useCallback(async (): Promise<void> => {
     const socket = socketRef.current;
-    if (!socket) return;
+    if (!socket || showingResults) return;
+    setShowingResults(true);
     try {
       const ack = await emitAck<AckResult>(socket, "reveal:ack", {});
       if (!ack.ok) setError(ack.error ?? "Could not show the results yet.");
     } catch {
       setError("Could not reach the game server — please try again.");
+    } finally {
+      setShowingResults(false);
     }
-  }, []);
+  }, [showingResults]);
 
   // Return to the GM console — shared by EVERY presenter phase's Return
   // button (scoring stage, JUDGING/REVEAL/RESULTS stage headers).
@@ -227,14 +259,17 @@ function PresenterBoard({
   // same ack shape as reveal:ack; the server only honours it during REVEAL).
   const extendReveal = useCallback(async (): Promise<void> => {
     const socket = socketRef.current;
-    if (!socket) return;
+    if (!socket || extendingReveal) return;
+    setExtendingReveal(true);
     try {
       const ack = await emitAck<AckResult>(socket, "reveal:extend", {});
       if (!ack.ok) setError(ack.error ?? "Could not extend the reveal.");
     } catch {
       setError("Could not reach the game server — please try again.");
+    } finally {
+      setExtendingReveal(false);
     }
-  }, []);
+  }, [extendingReveal]);
 
   // One-at-a-time stage (SCORING onward): which team's showcase fills the
   // screen. Wrap-around prev/next; the index clamps when the team count
@@ -359,9 +394,6 @@ function PresenterBoard({
   // wrap-around steps below keep the index in range otherwise.
   const clampedScoringIndex = scoringCount > 0 ? Math.min(scoringCardIndex, scoringCount - 1) : 0;
   const scoringCard = scoringCards[clampedScoringIndex] ?? null;
-  // Label identity — real team names are GM-only; the presenter shows the
-  // card's public label ("Card A"…).
-  const scoringCardName = scoringCard ? scoringCard.label : null;
   // cardId → team lookup for the unified side-by-side stage: prefer
   // card.teamId (the mapping rides the presenter payload from JUDGING
   // onward, e.g. after a JUDGING resync), else match the card's LABEL
@@ -384,6 +416,15 @@ function PresenterBoard({
     }
     return null;
   })();
+  // Open identity — the cards were built openly in front of the room, so
+  // the stage header shows the team identity ("Team A") whenever the team
+  // resolves; cardDisplayLabel covers the fallback (wire label → "Team
+  // {letter}"). Real team names stay GM-only.
+  const scoringCardName = scoringCard
+    ? scoringCardTeam
+      ? `Team ${scoringCardTeam.label}`
+      : cardDisplayLabel(scoringCard.label)
+    : null;
   const stepScoringCard = useCallback(
     (delta: number) => {
       setScoringCardIndex((i) => {
@@ -435,7 +476,17 @@ function PresenterBoard({
         <span className="cc-dot" role="status" aria-label={connected ? "connected" : "disconnected"}>
           {connected ? "● live" : "○ connecting…"}
         </span>
+        {/* Phase timer — BUILD/SCORING only (the timed phases); hidden
+            elsewhere. */}
+        {snapshot &&
+        (snapshot.phase === PHASE.BUILD || snapshot.phase === PHASE.SCORING) &&
+        remaining !== null ? (
+          <span className="cc-timer" role="timer" aria-label="time remaining">
+            ⏱ {fmt(remaining)}
+          </span>
+        ) : null}
       </header>
+      {connectionLost ? <p role="status" className="cc-error">Connection lost — retrying…</p> : null}
       {error ? (
         <p role="alert" className="cc-error">
           {error}
@@ -555,6 +606,32 @@ function PresenterBoard({
                   Return
                 </button>
               ) : null}
+              {/* REVEAL: the presenter can extend the reveal window and
+                  move the room to RESULTS — both handlers already existed
+                  (reveal:extend / reveal:ack; the server allows GM OR
+                  presenter) but had no buttons on this surface. */}
+              {snapshot.phase === PHASE.REVEAL ? (
+                <button
+                  type="button"
+                  className="cc-btn"
+                  data-testid="presenter-reveal-extend"
+                  disabled={extendingReveal}
+                  onClick={() => void extendReveal()}
+                >
+                  {extendingReveal ? "Working…" : "Add 30 seconds"}
+                </button>
+              ) : null}
+              {snapshot.phase === PHASE.REVEAL ? (
+                <button
+                  type="button"
+                  className="cc-btn cc-btn-primary"
+                  data-testid="presenter-reveal-ack"
+                  disabled={showingResults}
+                  onClick={() => void showResults()}
+                >
+                  {showingResults ? "Working…" : "Show results"}
+                </button>
+              ) : null}
               {snapshot.phase === PHASE.REVEAL ? (
                 <button
                   type="button"
@@ -609,13 +686,15 @@ function PresenterBoard({
       ) : null}
       {!snapshot ? <p className="cc-hint">Waiting for the first sync…</p> : null}
 
-      {/* SCORING: the label-identity single-card stage — replaces the team
-          stage (cycling team→card side by side would leak the card↔team
-          mapping) and the old chip console. Real team names are GM-only:
-          the stage header shows the card's public label ("Card A"…), the
-          card↔teamId mapping itself never rides the presenter payload
-          during SCORING — the server strips it; the client resolves the team
-          by label-letter match ("Card A" → team.label "A"). UNIFIED LAYOUT:
+      {/* SCORING: the single-card stage — replaces the team stage (cycling
+          team→card side by side would double the same card) and the old
+          chip console. Card identity is OPEN — the cards were built openly
+          in front of the room — so the stage header shows the team identity
+          ("Team A", via cardDisplayLabel); only real team names stay
+          GM-only. The card↔teamId mapping itself never rides the presenter
+          payload during SCORING — the server strips it; the client resolves
+          the team by label-letter match ("Card A" → team.label "A").
+          UNIFIED LAYOUT:
           the card renders via the same
           side-by-side PresenterTeamStage the REVEAL/RESULTS stage uses —
           fed from the client snapshot so a 0-prompt team shows its greeting

@@ -197,6 +197,9 @@ describe("PresenterTeamStage (SSR) — unified-layout props", () => {
   });
 
   it("shows the card label badge when cardLabel is provided", () => {
+    // cardLabel rides the wire as "Card B" (server format) — the component
+    // display-transforms it via cardDisplayLabel, so the badge reads
+    // "Team B" (open identity: cards were built openly in front of the room).
     const html = renderToStaticMarkup(
       <PresenterTeamStage
         {...COMMON_PROPS}
@@ -205,7 +208,7 @@ describe("PresenterTeamStage (SSR) — unified-layout props", () => {
       />,
     );
     expect(html).toContain("cc-badge");
-    expect(html).toContain("Card B");
+    expect(html).toContain(">Team B</span>");
   });
 
   it("showPromptAccordions={false} suppresses BOTH prompt accordions", () => {
@@ -310,13 +313,15 @@ describe("PresenterTeamStage (SSR) — presenter SCORING stage wiring", () => {
   });
 
   it("the scoring stage shows the label badge + tally chip but NO accordions", () => {
+    // SCORING_PROPS.cardLabel is the wire-format "Card A" — the badge must
+    // render the display form "Team A" (open identity via cardDisplayLabel).
     const html = renderToStaticMarkup(
       <PresenterTeamStage
         {...SCORING_PROPS}
         team={makeTeam({ montageStatus: "fallback" })}
       />,
     );
-    expect(html).toContain("Card A");
+    expect(html).toContain(">Team A</span>");
     expect(html).toContain("no votes yet");
     expect(html).not.toContain("View montage prompt");
     expect(html).not.toContain("View sticker prompts");

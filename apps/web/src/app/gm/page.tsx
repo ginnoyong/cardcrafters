@@ -34,7 +34,13 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties } from "re
 import dynamic from "next/dynamic";
 import QRCode from "qrcode";
 
-import { DEFAULT_CARD_RATIO_H, DEFAULT_CARD_RATIO_W, MAX_TEAMS, PHASE } from "@cardcrafters/shared";
+import {
+  DEFAULT_CARD_RATIO_H,
+  DEFAULT_CARD_RATIO_W,
+  MAX_DEMO_PLAYERS,
+  MAX_TEAMS,
+  PHASE,
+} from "@cardcrafters/shared";
 
 import { PeoplesChoiceBanner, StandingsList, WinnerBanner, teamLabel } from "@/components/Standings";
 import TeamJudgeCard, { JudgeScoreChip } from "@/components/TeamJudgeCard";
@@ -42,6 +48,7 @@ import TeamMiniCanvas from "@/components/TeamMiniCanvas";
 import { compareTeamLabels, sortByTeamLabel } from "@/lib/team-label-sort";
 import { minutesToSeconds } from "@/lib/timers";
 import {
+  createDemoSocket,
   createGameSocket,
   emitAck,
   friendlyJoinError,
@@ -97,10 +104,237 @@ function ConnectionDot({ connected }: { connected: boolean }) {
   );
 }
 
+/**
+ * Log out of the GM password session: clears the cc_gm_auth cookie via the
+ * raw-http logout route, then reloads onto the login page. Rendered small /
+ * subtle — in the landing setup card AND the Console header (cc-header).
+ */
+async function gmLogout(): Promise<void> {
+  try {
+    await fetch("/api/gm/logout", { method: "POST" });
+  } catch {
+    // Clearing the cookie is server-side; even on failure, bouncing to the
+    // login page is the safe landing (the gate will re-trigger if still authed).
+  }
+  window.location.href = "/gm/login";
+}
+
+function GmLogoutButton() {
+  return (
+    <button
+      type="button"
+      className="cc-btn cc-btn-small"
+      onClick={() => void gmLogout()}
+      aria-label="Log out of the GM console"
+    >
+      Log out
+    </button>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Demo mode: QR + link panel for the in-memory greeting-card demo rooms.
+// The GM subscribes to the demo room on the /demo namespace (demo:gm) to
+// show a live joined-count; "End demo" tears the room down, "Back" just
+// closes the panel — the demo keeps running in-memory either way.
+// ---------------------------------------------------------------------------
+
+function DemoPanel({ demoId, onClose }: { demoId: string; onClose: () => void }) {
+  const [joined, setJoined] = useState(0);
+  const [qr, setQr] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  // The demo:gm subscription was rejected (room gone / GM login required) —
+  // the panel degrades to a notice; QR/End are hidden, Back stays available.
+  const [rejected, setRejected] = useState(false);
+  // QR generation failure + retry (attempt counter bumps the QR effect deps).
+  const [qrError, setQrError] = useState(false);
+  const [qrAttempt, setQrAttempt] = useState(0);
+  // demo:gm ack timeout: show an error line + Retry (re-emits demo:gm).
+  const [ackError, setAckError] = useState(false);
+  const [ackAttempt, setAckAttempt] = useState(0);
+  const socketRef = useRef<ReturnType<typeof createDemoSocket> | null>(null);
+  // The GM page is client-only past the landing gate — window is safe here.
+  const joinUrl = `${window.location.origin}/demo/${demoId}`;
+
+  // QR — exact same pattern as the per-team join QRs above. A generation
+  // failure surfaces an error line + Retry (bumping the attempt counter
+  // re-runs this effect); the in-flight state stays "Generating QR…".
+  useEffect(() => {
+    let alive = true;
+    setQrError(false);
+    QRCode.toDataURL(joinUrl, { width: 240, margin: 1 })
+      .then((url) => {
+        if (alive) setQr(url);
+      })
+      .catch(() => {
+        if (alive) {
+          setQr(null);
+          setQrError(true);
+        }
+      });
+    return () => {
+      alive = false;
+    };
+  }, [joinUrl, qrAttempt]);
+
+  // Live player count: subscribe to the demo room; the demo:gm ack carries
+  // the count too, demo:state keeps it live as players join/leave. The ack
+  // can settle after cleanup (slow server / fast unmount) — every setState
+  // below is guarded by the `alive` flag (same pattern as the QR effect).
+  useEffect(() => {
+    let alive = true;
+    setAckError(false);
+    const socket = createDemoSocket();
+    socketRef.current = socket;
+    socket.connect();
+    const offState = onEvent<{ demoId: string; joined: number; capacity: number }>(
+      socket,
+      "demo:state",
+      (p) => {
+        if (p.demoId === demoId) setJoined(p.joined);
+      },
+    );
+    void emitAck<{ ok: boolean; playerCount?: number; capacity?: number }>(
+      socket,
+      "demo:gm",
+      { demoId },
+    )
+      .then((res) => {
+        if (!alive) return;
+        if (res.ok && typeof res.playerCount === "number") setJoined(res.playerCount);
+        else if (!res.ok) setRejected(true); // dead panel otherwise — show the notice
+      })
+      .catch(() => {
+        // Ack timeout — leave the panel open; show the error line + Retry.
+        if (alive) setAckError(true);
+      });
+    return () => {
+      alive = false;
+      offState();
+      socket.disconnect();
+      socketRef.current = null;
+    };
+  }, [demoId, ackAttempt]);
+
+  const copy = useCallback(() => {
+    void navigator.clipboard.writeText(joinUrl).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    });
+  }, [joinUrl]);
+
+  async function endDemo(): Promise<void> {
+    const socket = socketRef.current;
+    if (!socket) return;
+    try {
+      // demo:end is GM-only on the same socket that joined the room.
+      const ack = await emitAck<{ ok: boolean }>(socket, "demo:end", { demoId });
+      if (ack.ok) onClose();
+    } catch {
+      // Ack timeout — leave the panel open so the GM can retry.
+    }
+  }
+
+  if (rejected) {
+    return (
+      <section className="cc-card" aria-label="demo mode">
+        <h2>▶ Demo mode</h2>
+        <p className="cc-hint" aria-live="polite">
+          This demo has ended.
+        </p>
+        <div className="cc-btn-row">
+          <button type="button" className="cc-btn" onClick={() => onClose()}>
+            Back
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section className="cc-card" aria-label="demo mode">
+      <h2>▶ Demo mode</h2>
+      <div className="cc-qr-area is-active">
+        {qr ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img src={qr} alt={`QR code for the demo join link ${joinUrl}`} />
+        ) : qrError ? (
+          <>
+            <p role="alert" className="cc-error">
+              Could not generate the QR code.
+            </p>
+            <button
+              type="button"
+              className="cc-btn cc-btn-small"
+              onClick={() => setQrAttempt((n) => n + 1)}
+            >
+              Retry
+            </button>
+          </>
+        ) : (
+          <div className="cc-qr-placeholder">Generating QR…</div>
+        )}
+      </div>
+      <p className="cc-join-url">{joinUrl}</p>
+      <div className="cc-btn-row">
+        <button
+          type="button"
+          className="cc-btn cc-btn-copy"
+          onClick={copy}
+          aria-label="copy demo join link"
+        >
+          {copied ? "Copied ✓" : "Copy link"}
+        </button>
+      </div>
+      <p className="cc-hint" aria-live="polite">
+        {joined} of {MAX_DEMO_PLAYERS} joined
+      </p>
+      {ackError ? (
+        <>
+          <p role="alert" className="cc-error">
+            Lost contact with the demo room.
+          </p>
+          <div className="cc-btn-row">
+            <button
+              type="button"
+              className="cc-btn cc-btn-small"
+              onClick={() => setAckAttempt((n) => n + 1)}
+            >
+              Retry
+            </button>
+          </div>
+        </>
+      ) : null}
+      <p className="cc-hint">
+        Players scan the QR or open the link — each gets one AI-generated greeting card. No timers,
+        no scoring, no judging.
+      </p>
+      <div className="cc-btn-row">
+        <button type="button" className="cc-btn" onClick={() => onClose()}>
+          Back
+        </button>
+        <button type="button" className="cc-btn cc-btn-primary" onClick={() => void endDemo()}>
+          End demo
+        </button>
+      </div>
+    </section>
+  );
+}
+
 function PhaseBadge({ phase, round }: { phase: string | null; round: number | null }) {
+  // Phase color tie-in: BUILD sage / SCORING ochre / JUDGING plum (mirrors
+  // the phase-transition button colours; .cc-badge-* in globals.css).
+  const badgeClass =
+    phase === PHASE.BUILD
+      ? "cc-badge cc-badge-build"
+      : phase === PHASE.SCORING
+        ? "cc-badge cc-badge-score"
+        : phase === PHASE.JUDGING
+          ? "cc-badge cc-badge-judge"
+          : "cc-badge";
   return (
     <span
-      className="cc-badge"
+      className={badgeClass}
       aria-label={`phase ${phaseLabel(phase)}, round ${round ?? "unknown"}`}
     >
       {phaseLabel(phase)} · round {round ?? "—"}
@@ -141,7 +375,6 @@ function TeamCard({
   greetingText,
   members,
   qrActive,
-  scoringLabel,
   onToggleQr,
   onKick,
   onEditGreeting,
@@ -152,7 +385,6 @@ function TeamCard({
   greetingText: string;
   members: Array<{ id: string; nickname: string; connected: boolean }>;
   qrActive: boolean;
-  scoringLabel: string | null;
   onToggleQr: () => void;
   onKick: (playerId: string) => void;
   onEditGreeting: (teamId: string, text: string) => Promise<GreetingMutationResult>;
@@ -166,6 +398,13 @@ function TeamCard({
   const [error, setError] = useState<string | null>(null);
   const [qr, setQr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  // Roster density: large rosters collapse by default (≤3 members stay open).
+  // The user's explicit toggle overrides the derived default (null = follow
+  // the default). The default is DERIVED from the live members.length —
+  // rosters start EMPTY in the normal flow, so a mount-time capture
+  // (useState(members.length <= 3)) never collapsed once players joined later.
+  const [rosterOverride, setRosterOverride] = useState<boolean | null>(null);
+  const showRoster = rosterOverride ?? members.length <= 3;
 
   useEffect(() => {
     let alive = true;
@@ -223,8 +462,8 @@ function TeamCard({
   return (
     <div className="cc-team" aria-label={`team ${team.label} card`}>
       <div className="cc-card cc-team-card">
-        {/* Header — label-only identity ("Team A"). The scoring card label
-            ("Card A") appears from scoring onward on the judge boxes. */}
+        {/* Header — open identity ("Team A"): the cards were built openly
+            in front of the room; real team names stay GM-only. */}
         <h3 className="cc-team-name">Team {team.label}</h3>
 
         {/* Greeting text (or the generating placeholder). */}
@@ -351,7 +590,7 @@ function TeamCard({
             onClick={copy}
             aria-label={`copy join link for Team ${team.label}`}
           >
-            {copied ? "Copied ✓" : "Copy join link"}
+            {copied ? "Copied ✓" : "Copy link"}
           </button>
         </div>
       </div>
@@ -363,10 +602,21 @@ function TeamCard({
         <p className="cc-hint" aria-label={`team ${team.label} join status`}>
           {members.length} joined
         </p>
+        {members.length > 3 ? (
+          <button
+            type="button"
+            className="cc-btn cc-btn-small"
+            aria-expanded={showRoster}
+            aria-controls={`roster-${team.id}`}
+            onClick={() => setRosterOverride(!showRoster)}
+          >
+            {showRoster ? "Hide players" : `Show players (${members.length})`}
+          </button>
+        ) : null}
         {members.length === 0 ? (
           <p className="cc-hint">Nobody yet — share the QR!</p>
-        ) : (
-          <ul className="cc-player-list">
+        ) : showRoster || members.length <= 3 ? (
+          <ul id={`roster-${team.id}`} className="cc-player-list">
             {members.map((m) => (
               <li key={m.id}>
                 <span className="cc-dot-chip is-in" aria-hidden="true" />
@@ -382,7 +632,7 @@ function TeamCard({
               </li>
             ))}
           </ul>
-        )}
+        ) : null}
       </div>
     </div>
   );
@@ -494,16 +744,33 @@ function WinnerRevealCard({
 // Console (post-creation view) — socket + store wiring
 // ---------------------------------------------------------------------------
 
-function Console({ game }: { game: CreatedGame }) {
+function Console({
+  game,
+  demo,
+  onStartDemo,
+}: {
+  game: CreatedGame;
+  /** Active demo room (null = none) — the panel itself renders in GmPage. */
+  demo: { demoId: string } | null;
+  onStartDemo: () => void;
+}) {
   const { snapshot, dispatch } = useGameStore();
   const [actionError, setActionError] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
+  // Persistent reconnect banner (ITEM: connection-lost UX): true only after a
+  // successful connect that then dropped; cleared on the next reconnect.
+  const [connectionLost, setConnectionLost] = useState(false);
+  const everConnectedRef = useRef(false);
   // Single-QR accordion: the one team whose QR area is open (null = all closed).
   const [qrTeamId, setQrTeamId] = useState<string | null>(null);
   // Final polish window: set by the GM-only `montage:started` heads-up (emitted
   // just before the preScoring hook runs) and cleared by `scoring:started`.
   const [polishing, setPolishing] = useState(false);
   const socketRef = useRef<ReturnType<typeof createGameSocket> | null>(null);
+  // REVEAL: "Add 30 seconds" busy flag — blocks double-clicks while the
+  // gmAction ack is in flight (the phase change unmounts the button on
+  // success, but a second click before the ack could double-extend).
+  const [extendingReveal, setExtendingReveal] = useState(false);
 
   /** Core ack emitter — returns the result without touching the banner. */
   const emitGm = useCallback(
@@ -537,16 +804,34 @@ function Console({ game }: { game: CreatedGame }) {
     const socket = createGameSocket({ role: "gm", gameCode: game.code });
     socketRef.current = socket;
     const unsubscribers: Array<() => void> = [];
+    // The join ack can settle after the effect's cleanup (slow server /
+    // fast unmount) — the ack handlers below are guarded so no setState
+    // fires after unmount (same pattern as DemoPanel's alive flag).
+    let joinAckAlive = true;
 
     socket.on("connect", () => {
       void emitAck<AckResult>(socket, "join", joinPayload({ role: "gm", joinToken: game.code }))
         .then((ack) => {
+          if (!joinAckAlive) return;
           if (!ack.ok) setActionError(friendlyJoinError(ack.error));
-          else setConnected(true);
+          else {
+            setConnected(true);
+            everConnectedRef.current = true;
+            setConnectionLost(false);
+          }
         })
-        .catch((err: unknown) =>
-          setActionError(friendlyJoinError(err instanceof Error ? err.message : undefined)),
-        );
+        .catch((err: unknown) => {
+          if (!joinAckAlive) return;
+          setActionError(friendlyJoinError(err instanceof Error ? err.message : undefined));
+        });
+    });
+
+    // Drop the dot to "connecting" and raise the reconnect banner — but only
+    // once the console HAS been connected (a never-connected drop is just the
+    // initial connecting state, not a lost session).
+    socket.on("disconnect", () => {
+      setConnected(false);
+      if (everConnectedRef.current) setConnectionLost(true);
     });
 
     unsubscribers.push(
@@ -627,6 +912,7 @@ function Console({ game }: { game: CreatedGame }) {
 
     socket.connect();
     return () => {
+      joinAckAlive = false;
       for ( const off of unsubscribers) off();
       socket.close();
       socketRef.current = null;
@@ -680,9 +966,10 @@ function Console({ game }: { game: CreatedGame }) {
     // reorders the GM's console boxes. Tallies/View links are cardId-keyed
     // and unaffected.
     .sort((a, b) => compareTeamLabels(a.teamLabel, b.teamLabel));
-  // Card→scoring-label map: the scoring card's label ("Card A", …) is the
-  // stable display label during scoring/judging — show it on the team card
-  // header instead of the (player-facing) join label once cards exist.
+  // Card→scoring-label map: the scoring card's wire label ("Card A", …)
+  // feeds the JUDGE BOX headers — TeamJudgeCard renders it via
+  // cardDisplayLabel as the open team identity ("Team A"); real team names
+  // stay GM-only.
   const scoringLabelByTeam = new Map(
     scoringCards.filter((c) => typeof c.teamId === "string").map((c) => [c.teamId!, c.label]),
   );
@@ -753,6 +1040,19 @@ function Console({ game }: { game: CreatedGame }) {
   // standalone full-width control BELOW it (the old cc-scoring-console box
   // is retired).
   const judgeBoxes = judging || phase === PHASE.SCORING;
+  // Live-preview collapsible bucket: previews render outside SCORING/JUDGING
+  // only. Default OPEN in LOBBY/GREETINGS/BUILD, CLOSED in REVEAL/RESULTS —
+  // the state resets whenever the phase bucket changes (useEffect below).
+  const previewsBucket =
+    phase === PHASE.LOBBY || phase === PHASE.GREETINGS || phase === PHASE.BUILD
+      ? "early"
+      : phase === PHASE.REVEAL || phase === PHASE.RESULTS
+        ? "results"
+        : "hidden";
+  const [previewsOpen, setPreviewsOpen] = useState(previewsBucket !== "results");
+  useEffect(() => {
+    setPreviewsOpen(previewsBucket !== "results");
+  }, [previewsBucket]);
   // Judge boxes: displayed in ascending Card A → Card N sequence in BOTH
   // phases. The shuffled scoring order is the players' rating SEQUENCE —
   // the GM console is the console of record, and its boxes read in label
@@ -774,8 +1074,27 @@ function Console({ game }: { game: CreatedGame }) {
           <TimerBadge label="Scoring" seconds={snapshot?.scoringTimerSeconds ?? null} />
           {snapshot?.theme ? <span className="cc-badge">Theme: {snapshot.theme}</span> : null}
         </div>
-        <ConnectionDot connected={connected} />
+        <div className="cc-btn-row">
+          <ConnectionDot connected={connected} />
+          {demo ? null : (
+            <button
+              type="button"
+              className="cc-btn cc-btn-small"
+              onClick={onStartDemo}
+              aria-label="Start a demo"
+            >
+              ▶ Demo
+            </button>
+          )}
+          <GmLogoutButton />
+        </div>
       </header>
+
+      {connectionLost ? (
+        <p role="status" className="cc-error">
+          Connection lost — retrying…
+        </p>
+      ) : null}
 
       {actionError ? (
         <p role="alert" className="cc-error">
@@ -868,7 +1187,7 @@ function Console({ game }: { game: CreatedGame }) {
                         {judging ? (
                           <button
                             type="button"
-                            className="cc-btn cc-btn-small cc-btn-primary"
+                            className="cc-btn cc-btn-small"
                             data-testid={`gm-judge-pick-${team.id}`}
                             aria-label={`pick Team ${team.label} as the winner`}
                             onClick={() => void gmAction("judging:winner", { teamId: team.id })}
@@ -893,7 +1212,6 @@ function Console({ game }: { game: CreatedGame }) {
               greetingText={team.greetingText}
               members={team.members}
               qrActive={qrActive}
-              scoringLabel={scoringLabelByTeam.get(team.id) ?? null}
               onToggleQr={() => setQrTeamId(qrActive ? null : team.id)}
               onKick={(playerId) => void gmAction("gm:kick", { playerId })}
               // Greeting mutations surface their ack errors INLINE on the card
@@ -905,6 +1223,11 @@ function Console({ game }: { game: CreatedGame }) {
         })}
       </section>
       ) : null}
+
+      {/* JUDGING: the winner is crowned from any judge box's Pick winner
+          button — but the big screen can crown it too. One hint line under
+          the judge actions rows. */}
+      {judging ? <p className="cc-hint">The big screen can also crown the winner.</p> : null}
 
       {/* Single prominent Start control: below the roster/team cards, above
           the live card previews. Hidden once BUILD is underway. */}
@@ -929,16 +1252,16 @@ function Console({ game }: { game: CreatedGame }) {
         </section>
       ) : null}
 
-      {/* BUILD: "Start scoring" next to the phase-timer badges — ends the
+      {/* BUILD: "Start rating" next to the phase-timer badges — ends the
           build early (gm:stopBuild) and opens anonymous player ratings. */}
       {phase === PHASE.BUILD ? (
-        <section className="cc-start" aria-label="start scoring" data-testid="gm-start-scoring">
+        <section className="cc-start" aria-label="start rating" data-testid="gm-start-scoring">
           <button
             type="button"
             className="cc-btn cc-btn-primary cc-btn-start cc-btn-score"
             onClick={() => void gmAction("gm:stopBuild", {})}
           >
-            Start scoring
+            Start rating
           </button>
           <p className="cc-hint">
             Ends building now — each player rates the other teams' cards from 1 to 10.
@@ -956,7 +1279,7 @@ function Console({ game }: { game: CreatedGame }) {
 
       {/* SCORING: standalone "Go to judging" phase transition (gm:stopScoring
           locks the scores) — full-width cc-btn-primary in its own section,
-          mirroring the "Start scoring" pattern. The live averages moved into
+          mirroring the "Start rating" pattern. The live averages moved into
           the judge boxes above; the old cc-scoring-console box is retired. */}
       {phase === PHASE.SCORING ? (
         <section className="cc-start" aria-label="go to judging" data-testid="gm-go-judging">
@@ -976,38 +1299,45 @@ function Console({ game }: { game: CreatedGame }) {
           the Pick winner button (judging:winner), sorted the same way
           (avg desc → count desc → label). */}
 
-      {/* REVEAL/RESULTS: the winner banner + the winning team's big card +
-          People's Choice. At REVEAL the banner itself is a button-like
-          control that keeps the reveal on the big screen for another 30 s
-          (reveal:extend); at RESULTS the same banner renders inert (the
-          reveal is over). No team boxes above — the stage is the screen. */}
+      {/* REVEAL/RESULTS: the winner banner + People's Choice + the ranked
+          standings + the winning team's big card. At REVEAL a real button
+          below the banner keeps the reveal on the big screen for another 30 s
+          (reveal:extend); the banner itself is inert in both phases. No team
+          boxes above — the stage is the screen. */}
       {resultsStage && snapshot?.winnerTeamId ? (
         <>
+          <WinnerBanner label={winnerLabel || "…"} testId="gm-winner-banner" />
           {phase === PHASE.REVEAL ? (
             <div className="cc-reveal-extend-wrap">
-              <div
-                role="button"
-                tabIndex={0}
-                className="cc-reveal-extend"
-                aria-label="Keep the reveal on screen for another 30 seconds"
+              <button
+                type="button"
+                className="cc-btn"
                 data-testid="gm-reveal-extend"
-                onClick={() => void gmAction("reveal:extend", {})}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    void gmAction("reveal:extend", {});
-                  }
+                disabled={extendingReveal}
+                onClick={() => {
+                  if (extendingReveal) return;
+                  setExtendingReveal(true);
+                  void gmAction("reveal:extend", {}).finally(() => setExtendingReveal(false));
                 }}
               >
-                <WinnerBanner label={winnerLabel || "…"} testId="gm-winner-banner" />
-              </div>
+                {extendingReveal ? "Working…" : "Add 30 seconds"}
+              </button>
               <p className="cc-hint">
-                Click the banner to keep the reveal on the big screen for another 30 seconds.
+                Adds another 30 seconds to the reveal on the big screen.
               </p>
             </div>
-          ) : (
-            <WinnerBanner label={winnerLabel || "…"} testId="gm-winner-banner" />
-          )}
+          ) : null}
+          {peoplesChoiceLabel ? (
+            <PeoplesChoiceBanner label={peoplesChoiceLabel} testId="gm-peoples-choice" />
+          ) : null}
+          {/* Standings sit right after the banners, BEFORE the big winning
+              card (banner → People's Choice → standings → winner card). */}
+          <StandingsList
+            standings={snapshot.standings}
+            winnerTeamId={snapshot.winnerTeamId}
+            peoplesChoiceTeamId={snapshot.peoplesChoiceTeamId}
+            testId="gm-standings"
+          />
           {/* The winning team's AI-montage card — centered, 2× the standard
               hero width, with a light golden sparkle on the poster face;
               click/Enter/Space flips poster ⇄ sticker IN PLACE (no 3D modal
@@ -1020,50 +1350,50 @@ function Console({ game }: { game: CreatedGame }) {
               cardRatioH={snapshot?.cardRatioH ?? DEFAULT_CARD_RATIO_H}
             />
           ) : null}
-          {peoplesChoiceLabel ? (
-            <PeoplesChoiceBanner label={peoplesChoiceLabel} testId="gm-peoples-choice" />
-          ) : null}
         </>
       ) : null}
 
-      {/* Live previews: ONE card per team. GREETINGS: the greeting + an empty
-          canvas; BUILD: live items + layout — the AI-montage poster once it's
-          ready (click flips poster ⇄ sticker view; before that, the composed
-          canvas with a "Generating poster…" line). REVEAL/RESULTS: the same
-          flip cards (the 3D lightbox is gone — the winner gets its own big
-          flip card in the banner block above). HIDDEN in JUDGING and SCORING
-          (the judge boxes' flip visual carries the poster/sticker now). */}
+      {/* Live previews: ONE card per team, collapsible (density). GREETINGS:
+          the greeting + an empty canvas; BUILD: live items + layout — the
+          AI-montage poster once it's ready (click flips poster ⇄ sticker
+          view; before that, the composed canvas with a "Generating poster…"
+          line). REVEAL/RESULTS: the same flip cards (the 3D lightbox is gone
+          — the winner gets its own big flip card in the banner block above).
+          HIDDEN in JUDGING and SCORING (the judge boxes' flip visual carries
+          the poster/sticker now). Open by default in LOBBY/GREETINGS/BUILD,
+          closed by default in REVEAL/RESULTS (previewsBucket effect). */}
       {!judgeBoxes && snapshot && snapshot.teams.length > 0 ? (
-        <section aria-label="live card previews" className="cc-mini-grid">
-          {sortByTeamLabel(snapshot.teams).map((team) => {
-            // Montage state rides the live snapshot; the Console's merged
-            // teams map is the refresh fallback (REST summary fields).
-            const merged = teams.find((t) => t.id === team.id);
-            return (
-              <TeamMiniCanvas
-                key={team.id}
-                team={team}
-                montageStatus={merged?.montageStatus ?? team.montageStatus ?? null}
-                montageImageUrl={merged?.montageImageUrl ?? team.montageImageUrl ?? null}
-                cardRatioW={snapshot?.cardRatioW ?? DEFAULT_CARD_RATIO_W}
-                cardRatioH={snapshot?.cardRatioH ?? DEFAULT_CARD_RATIO_H}
-                preScoring={!resultsStage}
-              />
-            );
-          })}
+        <section aria-label="live card previews">
+          <button
+            type="button"
+            className="cc-btn cc-btn-small"
+            aria-expanded={previewsOpen}
+            aria-controls="gm-mini-previews"
+            onClick={() => setPreviewsOpen((v) => !v)}
+          >
+            {previewsOpen ? "Hide live card previews" : "Show live card previews"}
+          </button>
+          {previewsOpen ? (
+            <div id="gm-mini-previews" className="cc-mini-grid">
+              {sortByTeamLabel(snapshot.teams).map((team) => {
+                // Montage state rides the live snapshot; the Console's merged
+                // teams map is the refresh fallback (REST summary fields).
+                const merged = teams.find((t) => t.id === team.id);
+                return (
+                  <TeamMiniCanvas
+                    key={team.id}
+                    team={team}
+                    montageStatus={merged?.montageStatus ?? team.montageStatus ?? null}
+                    montageImageUrl={merged?.montageImageUrl ?? team.montageImageUrl ?? null}
+                    cardRatioW={snapshot?.cardRatioW ?? DEFAULT_CARD_RATIO_W}
+                    cardRatioH={snapshot?.cardRatioH ?? DEFAULT_CARD_RATIO_H}
+                    preScoring={!resultsStage}
+                  />
+                );
+              })}
+            </div>
+          ) : null}
         </section>
-      ) : null}
-
-      {/* Standings LAST in REVEAL/RESULTS: winner banner (with the winning
-          card) → every team's mini card → the ranked table. Gated the same
-          way as the banner block. */}
-      {resultsStage && snapshot?.winnerTeamId ? (
-        <StandingsList
-          standings={snapshot.standings}
-          winnerTeamId={snapshot.winnerTeamId}
-          peoplesChoiceTeamId={snapshot.peoplesChoiceTeamId}
-          testId="gm-standings"
-        />
       ) : null}
 
       {/* RESULTS-only all-cards zip export (code-as-capability GET endpoint;
@@ -1112,28 +1442,64 @@ export default function GmPage() {
   // flash while the game summary loads — show a reconnecting placeholder
   // instead until the console mounts (or an error surfaces).
   const [resuming, setResuming] = useState(false);
+  // The ?code= a resume attempt targeted (null = none). When a resume fails,
+  // the error line gets a "Try again" button that re-runs tryResume.
+  const [resumeCode, setResumeCode] = useState<string | null>(null);
+  // Demo mode: the active in-memory demo room (null = none). The panel
+  // overlays the console/landing view; "Back" keeps the demo running.
+  const [demo, setDemo] = useState<{ demoId: string } | null>(null);
 
-  // Resume an existing game from ?code= (reload/share of the console URL).
+  /** POST /api/demo → the raw-http server creates a DemoHub room (GM-gated
+   *  when GM_PASSWORD is set — 401 bounces to /gm/login). */
+  async function startDemo(): Promise<void> {
+    try {
+      const res = await fetch("/api/demo", { method: "POST" });
+      if (res.status === 401) {
+        // GM password auth is enabled and this browser isn't authed —
+        // go through the login page (preserve nothing, per the gate).
+        window.location.href = "/gm/login";
+        return;
+      }
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        setError(body.error === "starting_up" ? "Server is still starting — try again in a moment." : `Could not start the demo (HTTP ${res.status}).`);
+        return;
+      }
+      const body = (await res.json()) as { demoId: string };
+      setDemo({ demoId: body.demoId });
+    } catch {
+      setError("Could not reach the server to start the demo.");
+    }
+  }
+
+  /** Resume an existing game from its code (reload/share of the console
+   *  URL). Extracted from the mount effect so a failed resume can be
+   *  re-run from a "Try again" button next to the error. */
+  const tryResume = useCallback(async (code: string): Promise<void> => {
+    setResuming(true);
+    setError(null);
+    setResumeCode(code);
+    try {
+      const res = await fetch(`/api/games/${encodeURIComponent(code)}?full=1`);
+      if (!res.ok) {
+        setError(`No game with code ${code}.`);
+        return;
+      }
+      const body = (await res.json()) as { code: string; teams: TeamSetup[] };
+      setGame({ code: body.code, teams: body.teams });
+      setResumeCode(null);
+    } catch {
+      setError("Could not load the game summary.");
+    } finally {
+      setResuming(false);
+    }
+  }, []);
+
   useEffect(() => {
     const code = new URLSearchParams(window.location.search).get("code");
     if (!code) return;
-    setResuming(true);
-    void (async () => {
-      try {
-        const res = await fetch(`/api/games/${encodeURIComponent(code)}?full=1`);
-        if (!res.ok) {
-          setError(`No game with code ${code}.`);
-          return;
-        }
-        const body = (await res.json()) as { code: string; teams: TeamSetup[] };
-        setGame({ code: body.code, teams: body.teams });
-      } catch {
-        setError("Could not load the game summary.");
-      } finally {
-        setResuming(false);
-      }
-    })();
-  }, []);
+    void tryResume(code);
+  }, [tryResume]);
 
   async function createGame(): Promise<void> {
     const themeTrim = theme.trim();
@@ -1142,6 +1508,10 @@ export default function GmPage() {
       return;
     }
     setError(null);
+    // A failed resume must not leak into the create flow: a stale resumeCode
+    // would render the resume "Try again" button next to a create-game
+    // failure (the two errors share the same error slot).
+    setResumeCode(null);
     setCreating(true);
     try {
       const count = Number(teamCount);
@@ -1171,6 +1541,7 @@ export default function GmPage() {
       }
       const body = (await res.json()) as { code: string; teams: TeamSetup[] };
       setGame({ code: body.code, teams: body.teams });
+      setResumeCode(null);
       // Keep the console shareable/reloadable.
       window.history.replaceState(null, "", `/gm?code=${body.code}`);
     } catch (err) {
@@ -1183,11 +1554,12 @@ export default function GmPage() {
   return (
     <main className="cc-main">
       <h1>Card Crafters — Game Master</h1>
+      {demo ? <DemoPanel demoId={demo.demoId} onClose={() => setDemo(null)} /> : null}
       {game ? (
         <GameStoreProvider>
           {/* The presenter-view link renders inside <Console/> (gated on the
               phase — hidden during BUILD); see Console's return JSX. */}
-          <Console game={game} />
+          <Console game={game} demo={demo} onStartDemo={() => void startDemo()} />
         </GameStoreProvider>
       ) : resuming ? (
         /* Deep-link/resume in flight: hold this placeholder instead of the
@@ -1261,6 +1633,29 @@ export default function GmPage() {
               {error}
             </p>
           ) : null}
+          {error && resumeCode ? (
+            <div className="cc-btn-row">
+              <button
+                type="button"
+                className="cc-btn cc-btn-small"
+                onClick={() => void tryResume(resumeCode)}
+              >
+                Try again
+              </button>
+            </div>
+          ) : null}
+          <div className="cc-btn-row">
+            <button
+              type="button"
+              className="cc-btn"
+              disabled={demo !== null}
+              onClick={() => void startDemo()}
+              aria-label="Start a demo"
+            >
+              ▶ Demo
+            </button>
+            <GmLogoutButton />
+          </div>
         </form>
       )}
     </main>
